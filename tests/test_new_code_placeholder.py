@@ -73,7 +73,7 @@ def test_placeholder_absent_on_exact_match_case_insensitive(qtbot, tmp_path):
     assert window.code_tree.topLevelItemCount() == 1
 
 
-def test_placeholder_absent_when_focus_leaves_the_filter_field(qtbot, tmp_path):
+def test_placeholder_absent_when_focus_leaves_the_codebook_pane(qtbot, tmp_path):
     window = MainWindow()
     qtbot.addWidget(window)
     window.show()
@@ -230,3 +230,75 @@ def test_placeholder_does_not_create_a_code_until_enter_is_pressed(qtbot, tmp_pa
 
     assert db.list_codes(window.conn) == []
     assert window.code_tree.topLevelItem(0).data(0, Qt.UserRole) == NEW_CODE_MARKER
+
+
+def test_placeholder_persists_when_focus_moves_to_the_code_tree(qtbot, tmp_path):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    window.create_project(tmp_path / "project.sqlite")
+    window.add_code("Frustration")
+
+    _focus_filter(window, qtbot)
+    window.code_filter_input.setText("frus")
+    window.code_filter_input.cyclePressed.emit(-1)
+    assert window.code_tree.currentItem() is window._new_code_item
+
+    window.code_tree.setFocus()
+    qtbot.waitUntil(lambda: window.code_tree.hasFocus())
+
+    assert window.code_tree.topLevelItem(0).text(0) == NEW_CODE_LABEL
+    assert window.code_tree.currentItem() is window._new_code_item
+
+
+def test_placeholder_persists_when_focus_moves_to_the_sort_combo(qtbot, tmp_path):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    window.create_project(tmp_path / "project.sqlite")
+
+    _focus_filter(window, qtbot)
+    window.code_filter_input.setText("frus")
+
+    window.code_sort_combo.setFocus()
+    qtbot.waitUntil(lambda: window.code_sort_combo.hasFocus())
+
+    assert window.code_tree.topLevelItem(0).text(0) == NEW_CODE_LABEL
+
+
+def test_double_clicking_the_placeholder_creates_a_new_code(qtbot, tmp_path):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    window.create_project(tmp_path / "project.sqlite")
+    window.add_code("Frustration")
+
+    _focus_filter(window, qtbot)
+    window.code_filter_input.setText("frus")
+    window.code_tree.setFocus()
+    qtbot.waitUntil(lambda: window.code_tree.hasFocus())
+
+    window.code_tree.itemDoubleClicked.emit(window._new_code_item, 0)
+
+    names = sorted(code.name for code in db.list_codes(window.conn))
+    assert names == ["Frustration", "frus"]
+    assert window.code_filter_input.text() == ""
+
+
+def test_placeholder_has_no_context_menu(qtbot, tmp_path, monkeypatch):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    window.create_project(tmp_path / "project.sqlite")
+
+    _focus_filter(window, qtbot)
+    window.code_filter_input.setText("frus")
+    window.code_tree.setFocus()
+    qtbot.waitUntil(lambda: window.code_tree.hasFocus())
+
+    rect = window.code_tree.visualItemRect(window._new_code_item)
+    monkeypatch.setattr(
+        "openansho.ui.main_window.QMenu.exec",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("menu shown")),
+    )
+    window._on_code_context_menu(rect.center())
