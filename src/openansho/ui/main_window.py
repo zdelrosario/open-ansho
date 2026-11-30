@@ -432,6 +432,10 @@ class MainWindow(QMainWindow):
         code_splitter = QSplitter(Qt.Vertical)
 
         tree_container = QWidget()
+        # The Codebook pane as a whole (label, sort, filter, tree, Apply
+        # button): the "(add new code)" placeholder stays up while focus is
+        # anywhere in here, not only in the filter field.
+        self.codebook_pane = tree_container
         tree_layout = QVBoxLayout(tree_container)
         tree_layout.setContentsMargins(0, 0, 0, 0)
         tree_layout.addWidget(QLabel("Codebook"))
@@ -977,6 +981,9 @@ class MainWindow(QMainWindow):
         # Deliberately leaves the viewer's selection and focus untouched (unlike
         # the code-filter's Enter-to-apply, which collapses the selection) so
         # double-clicking further codes keeps applying them to the same span.
+        if item is self._new_code_item:
+            self._create_and_apply_new_code(self.code_filter_input.text().strip())
+            return
         self._apply_code_to_viewer_selection(item.data(0, Qt.UserRole))
 
     def _on_code_sort_changed(self, index: int) -> None:
@@ -1043,13 +1050,16 @@ class MainWindow(QMainWindow):
         if code_item is None:
             QMessageBox.information(self, "No Code Selected", "Select a code to apply first.")
             return
+        if code_item is self._new_code_item:
+            self._create_and_apply_new_code(self.code_filter_input.text().strip())
+            return
         self._apply_code_to_viewer_selection(code_item.data(0, Qt.UserRole))
 
     def _on_code_context_menu(self, pos) -> None:
         if self.conn is None:
             return
         item = self.code_tree.itemAt(pos)
-        if item is None:
+        if item is None or item is self._new_code_item:
             return
         code_id = item.data(0, Qt.UserRole)
         code = db.get_code(self.conn, code_id)
@@ -2624,9 +2634,10 @@ class MainWindow(QMainWindow):
     def _update_new_code_placeholder(self) -> None:
         """Show/hide the "(add new code)" affordance in the code tree.
 
-        It only belongs at the top of the list while the filter field is
-        focused, holds non-empty text, and that text isn't an exact match
-        for an existing code — otherwise Enter should act on a real code.
+        It only belongs at the top of the list while focus is somewhere in
+        the Codebook pane (the filter field, the tree, ...), the filter holds
+        non-empty text, and that text isn't an exact match for an existing
+        code — otherwise Enter should act on a real code.
         """
         had_placeholder_selected = (
             self._new_code_item is not None
@@ -2638,7 +2649,10 @@ class MainWindow(QMainWindow):
                 self.code_tree.takeTopLevelItem(index)
             self._new_code_item = None
 
-        if self.conn is None or QApplication.focusWidget() is not self.code_filter_input:
+        focus_widget = QApplication.focusWidget()
+        if self.conn is None or focus_widget is None or not (
+            focus_widget is self.codebook_pane or self.codebook_pane.isAncestorOf(focus_widget)
+        ):
             return
         text = self.code_filter_input.text().strip()
         if not text or self._code_name_exists(text):
