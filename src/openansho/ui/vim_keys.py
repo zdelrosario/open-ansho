@@ -229,12 +229,17 @@ class VimTextNavigation:
         self._pending_g = False
         self._pending_z = False
 
-        if key == Qt.Key_E and event.modifiers() & Qt.ControlModifier:
+        # On macOS Qt reports the physical Ctrl key as MetaModifier (and Cmd as
+        # ControlModifier), so accept either, or Ctrl+E would fall through to
+        # the plain `e` motion and move the cursor instead of scrolling.
+        control = bool(event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier))
+
+        if key == Qt.Key_E and control:
             self._scroll_viewport_lines(1)
             event.accept()
             return
 
-        if key == Qt.Key_Y and event.modifiers() & Qt.ControlModifier:
+        if key == Qt.Key_Y and control:
             self._scroll_viewport_lines(-1)
             event.accept()
             return

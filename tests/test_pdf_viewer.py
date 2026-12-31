@@ -1,5 +1,6 @@
 """The PDF pane itself: how it lays pages out, zooms, and carries a cursor."""
 
+import pytest
 from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 
@@ -506,3 +507,24 @@ def test_capital_m_lands_mid_viewport_in_the_pdf_pane(qtbot, tmp_path, write_pdf
     tops = sorted(line[1] for line in viewer._visible_lines())
     line_pitch = sorted(b - a for a, b in zip(tops, tops[1:]))[len(tops) // 2]
     assert abs(rect.center().y() - viewer.viewport().height() / 2) <= line_pitch / 2 + 1
+
+
+@pytest.mark.parametrize("modifier", [Qt.ControlModifier, Qt.MetaModifier])
+def test_ctrl_e_and_ctrl_y_scroll_the_pdf_without_moving_cursor(
+    qtbot, tmp_path, write_pdf, modifier
+):
+    window = open_pdf(qtbot, tmp_path, write_pdf)
+    viewer = window.pdf_viewer
+    viewer.setFocus()
+    qtbot.waitUntil(lambda: viewer.hasFocus())
+    scrollbar = viewer.verticalScrollBar()
+    position_before = viewer.textCursor().position()
+
+    QTest.keyClick(viewer, Qt.Key_E, modifier)
+    scrolled = scrollbar.value()
+    assert scrolled > 0
+    assert viewer.textCursor().position() == position_before
+
+    QTest.keyClick(viewer, Qt.Key_Y, modifier)
+    assert scrollbar.value() < scrolled
+    assert viewer.textCursor().position() == position_before

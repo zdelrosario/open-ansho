@@ -1,3 +1,4 @@
+import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QTextCursor
 from PySide6.QtTest import QTest
@@ -1057,3 +1058,23 @@ def test_zb_puts_cursor_line_at_bottom_when_paragraphs_wrap(qtbot):
     QTest.keyClick(viewer, Qt.Key_B)
 
     assert viewer._visible_lines()[-1][0] == _cursor_line_start(viewer)
+
+
+@pytest.mark.parametrize("modifier", [Qt.ControlModifier, Qt.MetaModifier])
+def test_ctrl_e_and_ctrl_y_scroll_one_line_without_moving_cursor(qtbot, modifier):
+    # Qt on macOS reports the physical Ctrl key as MetaModifier, so both count.
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30)
+    scrollbar = viewer.verticalScrollBar()
+    position_before = viewer.textCursor().position()
+    value_before = scrollbar.value()
+
+    QTest.keyClick(viewer, Qt.Key_E, modifier)
+    assert scrollbar.value() == value_before + 1
+    assert viewer.textCursor().position() == position_before
+
+    QTest.keyClick(viewer, Qt.Key_Y, modifier)
+    QTest.keyClick(viewer, Qt.Key_Y, modifier)
+    assert scrollbar.value() == value_before - 1
+    assert viewer.textCursor().position() == position_before
+    assert not viewer.textCursor().hasSelection()

@@ -38,7 +38,7 @@ SHORTCUT_SECTIONS = [
             ("zz", "Center the viewport on the current cursor line"),
             ("zt", "Scroll the viewport so the current cursor line is at the top"),
             ("zb", "Scroll the viewport so the current cursor line is at the bottom"),
-            ("Ctrl+E / Ctrl+Y", "Scroll the viewport down / up by one line"),
+            ("Ctrl+E / Ctrl+Y", "Scroll the viewport down / up by one line, leaving the cursor in place"),
             ("f<char> / F<char>", "Jump forward / backward to next occurrence of char in document"),
             ("v", "Toggle visual (selection) mode"),
             ("V", "Enter visual mode with the entire current line selected"),
