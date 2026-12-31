@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QTextEdit
 
@@ -191,6 +191,18 @@ class VimTextViewer(VimTextNavigation, QPlainTextEdit):
         return whole or partial
 
     
+    def _cursor_rect(self, position: int | None = None) -> QRectF:
+        """Viewport rectangle of the character at `position` (the cursor's by default)."""
+        if position is None:
+            return QRectF(self.cursorRect())
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        return QRectF(self.cursorRect(cursor))
+
+    def _position_at(self, point: QPointF) -> int | None:
+        """Position of the character under viewport `point`."""
+        return self.cursorForPosition(point.toPoint()).position()
+
     def _cursor_display_line(self) -> int:
         """The scrollbar value that puts the cursor's display line at the top.
 

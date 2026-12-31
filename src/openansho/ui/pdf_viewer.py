@@ -526,6 +526,15 @@ class PdfViewer(VimTextNavigation, QAbstractScrollArea):
                 (whole if rect.top() >= 0 and rect.bottom() <= height else partial).append(entry)
         return whole or partial
 
+    def _position_at(self, point: QPointF) -> int | None:
+        """Content offset of the character under viewport `point`, if on a page."""
+        if self._text_map is None:
+            return None
+        page = self.page_at(point.toPoint())
+        if page is None:
+            return None
+        return self._text_map.offset_at(page, self.to_page_point(page, point.toPoint()))
+
     def _line_height(self) -> int:
         rect = self._cursor_rect()
         return max(int(rect.height()), 1) if not rect.isEmpty() else 16

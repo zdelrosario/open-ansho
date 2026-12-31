@@ -1078,3 +1078,62 @@ def test_ctrl_e_and_ctrl_y_scroll_one_line_without_moving_cursor(qtbot, modifier
     assert scrollbar.value() == value_before - 1
     assert viewer.textCursor().position() == position_before
     assert not viewer.textCursor().hasSelection()
+
+
+def _press_until(viewer, key, done, limit=200):
+    for _ in range(limit):
+        if done():
+            return
+        QTest.keyClick(viewer, key, Qt.ControlModifier)
+    raise AssertionError("never reached the expected state")
+
+
+def test_ctrl_e_pushes_the_cursor_down_once_its_line_reaches_the_top(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30, offset=17)
+    position_before = viewer.textCursor().position()
+    column_x = viewer.cursorRect().left()
+
+    # The cursor stays where it is while its line is still on screen...
+    _press_until(viewer, Qt.Key_E, lambda: viewer.cursorRect().top() <= 1)
+    assert viewer.textCursor().position() == position_before
+
+    # ...then rides the top edge, keeping its column, as scrolling continues.
+    for _ in range(3):
+        QTest.keyClick(viewer, Qt.Key_E, Qt.ControlModifier)
+        lines = viewer._visible_lines()
+        assert _cursor_line_start(viewer) == lines[0][0]
+        assert abs(viewer.cursorRect().left() - column_x) <= viewer.fontMetrics().horizontalAdvance("w")
+    assert viewer.textCursor().position() > position_before
+
+
+def test_ctrl_y_pushes_the_cursor_up_once_its_line_reaches_the_bottom(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30, offset=17)
+    position_before = viewer.textCursor().position()
+    height = viewer.viewport().height()
+    line_height = viewer.fontMetrics().lineSpacing()
+
+    _press_until(
+        viewer, Qt.Key_Y, lambda: viewer.cursorRect().bottom() + line_height > height
+    )
+    assert viewer.textCursor().position() == position_before
+
+    for _ in range(3):
+        QTest.keyClick(viewer, Qt.Key_Y, Qt.ControlModifier)
+        assert _cursor_line_start(viewer) == viewer._visible_lines()[-1][0]
+    assert viewer.textCursor().position() < position_before
+
+
+def test_ctrl_e_in_visual_mode_extends_the_selection_with_the_pushed_cursor(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30, offset=17)
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_T)
+    QTest.keyClick(viewer, Qt.Key_V)
+    anchor = viewer.textCursor().anchor()
+
+    QTest.keyClick(viewer, Qt.Key_E, Qt.ControlModifier)
+
+    assert viewer.textCursor().anchor() == anchor
+    assert viewer.textCursor().position() > anchor

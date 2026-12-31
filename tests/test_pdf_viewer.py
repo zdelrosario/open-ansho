@@ -528,3 +528,27 @@ def test_ctrl_e_and_ctrl_y_scroll_the_pdf_without_moving_cursor(
     QTest.keyClick(viewer, Qt.Key_Y, modifier)
     assert scrollbar.value() < scrolled
     assert viewer.textCursor().position() == position_before
+
+
+def test_ctrl_e_keeps_the_pdf_cursor_on_screen_once_it_reaches_the_top(
+    qtbot, tmp_path, write_pdf
+):
+    pages = [[f"Page {p} line {i}." for i in range(30)] for p in range(2)]
+    window = open_pdf(qtbot, tmp_path, write_pdf, pages=pages, viewport=(500, 200))
+    viewer = window.pdf_viewer
+    viewer.setFocus()
+    qtbot.waitUntil(lambda: viewer.hasFocus())
+    height = viewer.viewport().height()
+    start = viewer.textCursor().position()
+
+    for _ in range(40):
+        QTest.keyClick(viewer, Qt.Key_E, Qt.ControlModifier)
+        rect = viewer._cursor_rect()
+        assert rect.top() >= 0 and rect.bottom() <= height
+
+    assert viewer.verticalScrollBar().value() > 0
+    assert viewer.textCursor().position() > start
+
+    moved_to = viewer.textCursor().position()
+    QTest.keyClick(viewer, Qt.Key_Y, Qt.ControlModifier)
+    assert viewer.textCursor().position() == moved_to  # room below: it stays put
