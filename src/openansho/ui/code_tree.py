@@ -96,6 +96,15 @@ class CodeTreeWidget(QTreeWidget):
         bar = self.verticalScrollBar()
         return bar.value() > bar.minimum(), bar.value() < bar.maximum()
 
+    def currentChanged(self, current, previous) -> None:
+        super().currentChanged(current, previous)
+        # setAutoScroll(False) above is about drags, but Qt also reads it to
+        # decide whether to bring a newly current code into view. Without
+        # this, cycling codes with Up/Down (from the filter box or here) can
+        # walk the highlight off the visible part of the list.
+        if current.isValid() and not self._dragging:
+            self.scrollTo(current, QAbstractItemView.EnsureVisible)
+
     def startDrag(self, supported_actions) -> None:
         # QDrag.exec blocks until the drag ends, however it ends (a drop
         # anywhere, Escape), so this is the one place sure to see it finish.

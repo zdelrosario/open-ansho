@@ -127,3 +127,24 @@ def test_drag_scroll_stops_at_the_top(qtbot, monkeypatch):
 
     assert bar.value() == bar.minimum()
     assert tree.scroll_zone_shading() == (False, True)
+
+
+def test_changing_the_current_code_scrolls_it_into_view(qtbot):
+    tree = _scrollable_tree(qtbot)
+    bar = tree.verticalScrollBar()
+    assert bar.value() == bar.minimum()
+
+    def in_view(item):
+        # Qt's per-pixel scrollTo can stop one pixel short of the bottom.
+        rect = tree.visualItemRect(item)
+        return rect.top() >= 0 and rect.bottom() <= tree.viewport().rect().bottom() + 1
+
+    last = tree.topLevelItem(tree.topLevelItemCount() - 1)
+    tree.setCurrentItem(last)
+
+    assert in_view(last)
+
+    first = tree.topLevelItem(0)
+    tree.setCurrentItem(first)
+
+    assert in_view(first)
