@@ -425,3 +425,55 @@ def test_undo_history_reopens_with_the_project(qtbot, tmp_path):
 def test_undo_shortcuts_are_documented():
     keys = {key for _section, shortcuts in SHORTCUT_SECTIONS for key, _ in shortcuts}
     assert {"u", "Ctrl+R", "Ctrl+Z", "Ctrl+Shift+Z"} <= keys
+
+
+def _scrolled_window(qtbot, tmp_path):
+    """A long document, scrolled down, with the cursor partway through it."""
+    content = "".join(f"Line {n} of a long document.\n" for n in range(300))
+    window = _window_with_document(qtbot, tmp_path, content)
+    window.show()
+    window.resize(800, 400)
+    window.viewer.setFocus()
+    qtbot.waitUntil(lambda: window.viewer.hasFocus())
+    position = content.index("Line 150 ")
+    cursor = window.viewer.textCursor()
+    cursor.setPosition(position + 3)
+    window.viewer.setTextCursor(cursor)
+    window.viewer.centerCursor()
+    assert window.viewer.verticalScrollBar().value() > 0
+    return window, position
+
+
+def test_u_moves_neither_the_cursor_nor_the_viewport(qtbot, tmp_path):
+    window, position = _scrolled_window(qtbot, tmp_path)
+    code = window.add_code("Theme")
+    window.apply_segment(code.id, position, position + 8)
+    scroll = window.viewer.verticalScrollBar().value()
+    cursor_position = window.viewer.textCursor().position()
+
+    QTest.keyClick(window.viewer, Qt.Key_U)
+
+    assert _segments(window) == []
+    assert window.viewer.textCursor().position() == cursor_position
+    assert window.viewer.verticalScrollBar().value() == scroll
+
+    QTest.keyClick(window.viewer, Qt.Key_R, Qt.ControlModifier)
+
+    assert len(_segments(window)) == 1
+    assert window.viewer.textCursor().position() == cursor_position
+    assert window.viewer.verticalScrollBar().value() == scroll
+
+
+def test_undoing_typed_text_moves_neither_the_cursor_nor_the_viewport(qtbot, tmp_path):
+    window, position = _scrolled_window(qtbot, tmp_path)
+    window.viewer.enter_insert_mode()
+    QTest.keyClicks(window.viewer, "XYZ")
+    window.viewer.exit_insert_mode()
+    scroll = window.viewer.verticalScrollBar().value()
+    cursor_position = window.viewer.textCursor().position()
+
+    QTest.keyClick(window.viewer, Qt.Key_U)
+
+    assert "XYZ" not in window.viewer.toPlainText()
+    assert window.viewer.textCursor().position() == cursor_position
+    assert window.viewer.verticalScrollBar().value() == scroll

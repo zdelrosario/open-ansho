@@ -1607,9 +1607,11 @@ class MainWindow(QMainWindow):
         """Bring every pane back in line with the database after undo/redo.
 
         Anything can have changed — documents, their text, codes, segments —
-        so everything is reloaded. A step made inside a document brings that
-        document up, so the user sees what was undone; otherwise the open one
-        stays open, cursor and all, unless the step took it away.
+        so everything is reloaded. A step made in another document brings
+        that document up, so the user sees what was undone. When the step
+        belongs to the open document (or to none), the document stays as it
+        is on screen: its text is patched in place and neither the cursor
+        nor the viewport moves, the way vim's `u` leaves the view alone.
         """
         document_ids = {doc.id for doc in db.list_documents(self.conn)}
         current_id = self._current_document_id
@@ -1619,25 +1621,72 @@ class MainWindow(QMainWindow):
             target_id = current_id
         else:
             target_id = None
-        position = self.active_viewer.textCursor().position()
         if self._last_selected_code_id is not None and (
             db.get_code(self.conn, self._last_selected_code_id) is None
         ):
             self._last_selected_code_id = None
 
-        # Repopulating the list clears its selection, which unloads the
-        # document; selecting it again reloads its (possibly restored) text.
-        self._refresh_documents()
-        self._refresh_user_filter()
-        if target_id is not None:
-            self._select_document(target_id)
-            if target_id == current_id:
-                cursor = self.active_viewer.textCursor()
-                cursor.setPosition(min(position, len(self.active_viewer.toPlainText())))
-                self.active_viewer.setTextCursor(cursor)
+        if target_id is not None and target_id == current_id:
+            # Repopulating the list would clear its selection and unload the
+            # document, so it is done with its signals held back.
+            self.document_list.blockSignals(True)
+            try:
+                self._refresh_documents()
+                self._select_document(target_id)
+            finally:
+                self.document_list.blockSignals(False)
+            self._refresh_user_filter()
+            self._patch_open_document_text(db.get_document(self.conn, target_id).content)
+        else:
+            # Repopulating the list clears its selection, which unloads the
+            # document; selecting one again loads its text.
+            self._refresh_documents()
+            self._refresh_user_filter()
+            if target_id is not None:
+                self._select_document(target_id)
         self._refresh_codes()
         self._refresh_highlights()
         self._render_segments_panel()
+
+    def _patch_open_document_text(self, content: str) -> None:
+        """Make the open document's text `content` without moving the view.
+
+        Only the span that differs is replaced, and the cursor (or selection)
+        and both scrollbars are put back exactly where they were.
+        """
+        viewer = self.active_viewer
+        old = viewer.toPlainText()
+        if old == content:
+            return
+        cursor = viewer.textCursor()
+        anchor, position = cursor.anchor(), cursor.position()
+        vertical = viewer.verticalScrollBar().value()
+        horizontal = viewer.horizontalScrollBar().value()
+
+        prefix = 0
+        limit = min(len(old), len(content))
+        while prefix < limit and old[prefix] == content[prefix]:
+            prefix += 1
+        suffix = 0
+        while (
+            suffix < limit - prefix
+            and old[len(old) - 1 - suffix] == content[len(content) - 1 - suffix]
+        ):
+            suffix += 1
+        start = text_offsets.to_qt_position(old, prefix)
+        removed_end = text_offsets.to_qt_position(old, len(old) - suffix)
+        viewer.replace_text(start, removed_end - start, content[prefix : len(content) - suffix])
+
+        length = text_offsets.to_qt_position(content, len(content))
+        cursor = viewer.textCursor()
+        cursor.setPosition(min(anchor, length))
+        cursor.setPosition(min(position, length), QTextCursor.KeepAnchor)
+        viewer.setTextCursor(cursor)
+        # Setting the cursor scrolls to it; put the view back. The bar may
+        # have been past its natural end (after `zt`), so allow for that.
+        viewer._overscroll.allow(vertical)
+        viewer.verticalScrollBar().setValue(vertical)
+        viewer.horizontalScrollBar().setValue(horizontal)
 
     def _update_undo_actions(self) -> None:
         undo_step = db.peek_undo(self.conn) if self.conn is not None else None
