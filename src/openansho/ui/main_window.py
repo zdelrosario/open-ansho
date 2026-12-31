@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import functools
 import html
 import random
 import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSettings, Qt
@@ -38,6 +41,7 @@ from PySide6.QtWidgets import (
 from openansho import (
     __version__,
     db,
+    history_summary,
     pdf_extract,
     project_merge,
     reporting,
@@ -60,11 +64,16 @@ from openansho.ui.font_scale import (
     clamp_font_scale,
     font_scale_style,
 )
+from openansho.ui.history_dialog import EditHistoryDialog, EditHistoryRow
 from openansho.ui.merge_codes_dialog import MergeCodesDialog
 from openansho.ui.merge_project_dialog import MergeProjectDialog
 from openansho.ui.os_theme import detect_dark_mode
 from openansho.ui.pdf_viewer import PdfPane, RegionMark
-from openansho.ui.preferences_dialog import PreferencesDialog
+from openansho.ui.preferences_dialog import (
+    MAX_HISTORY_LIMIT,
+    MIN_HISTORY_LIMIT,
+    PreferencesDialog,
+)
 from openansho.ui.report_dialog import CodeFrequencyDialog, CodeUserFrequencyDialog
 from openansho.ui.shortcuts_dialog import ShortcutsDialog
 from openansho.ui.vim_viewer import CodeHighlight, VimTextViewer
@@ -124,6 +133,10 @@ RECENT_PROJECTS_KEY = "recentProjects"
 MAX_RECENT_PROJECTS = 10
 DARK_MODE_KEY = "darkMode"
 FONT_SCALE_KEY = "fontScalePercent"
+HISTORY_LIMIT_KEY = "undoHistoryLimit"
+
+UNDO_LABEL = "&Undo"
+REDO_LABEL = "&Redo"
 
 BASE_COLOR_CLASSES = [
     "#D81B60",
@@ -300,6 +313,34 @@ def _segment_tooltip(full_text: str, doc_name: str, username: str) -> str:
     )
 
 
+def _undoable_action(label: str, *, in_document: bool = False):
+    """Record everything a `MainWindow` method changes as one undo step.
+
+    `in_document` marks an action made inside the open document (coding,
+    regions), so undoing it brings that document back up to show the change.
+    """
+
+    def decorate(method):
+        @functools.wraps(method)
+        def wrapper(self, *args, **kwargs):
+            document_id = self._current_document_id if in_document else None
+            with self._undoable(label, document_id):
+                return method(self, *args, **kwargs)
+
+        return wrapper
+
+    return decorate
+
+
+def _format_history_time(created_at: str) -> str:
+    """A step's stored UTC timestamp, in local time to the minute."""
+    try:
+        moment = datetime.fromisoformat(created_at)
+    except ValueError:
+        return created_at
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
+
+
 class MainWindow(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
@@ -319,6 +360,16 @@ class MainWindow(QMainWindow):
             )
         )
         apply_font_scale(self._font_scale_percent)
+        self._history_limit = self._clamp_history_limit(
+            self._settings.value(HISTORY_LIMIT_KEY, db.DEFAULT_HISTORY_LIMIT, type=int)
+        )
+        # How many `_undoable` blocks are open: only the outermost one opens
+        # and closes a history step, so an action built from other actions
+        # (add a code, then apply it) undoes as one.
+        self._history_depth = 0
+        # An insert-mode session is one undo step, however many keys it took,
+        # the way vim treats it; it stays open until insert mode ends.
+        self._typing_step_open = False
 
         self.setWindowTitle(APP_TITLE)
         self.resize(1150, 650)
@@ -618,6 +669,24 @@ class MainWindow(QMainWindow):
                 if not viewer_searching and QApplication.focusWidget() is self.active_viewer:
                     self._on_show_shortcuts()
                     return True
+            elif event.key() == Qt.Key_U:
+                if (
+                    QApplication.focusWidget() is self.active_viewer
+                    and self.active_viewer.mode == VimTextViewer.NORMAL
+                    and not event.modifiers() & (Qt.ShiftModifier | Qt.ControlModifier | Qt.MetaModifier)
+                ):
+                    self.undo()
+                    return True
+            elif event.key() == Qt.Key_R:
+                # On macOS Qt reports the physical Ctrl key as MetaModifier
+                # (and Cmd as ControlModifier); accept either, as Ctrl+E does.
+                if (
+                    QApplication.focusWidget() is self.active_viewer
+                    and self.active_viewer.mode == VimTextViewer.NORMAL
+                    and event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier)
+                ):
+                    self.redo()
+                    return True
         return super().eventFilter(watched, event)
 
     def _build_menu(self) -> None:
@@ -708,6 +777,26 @@ class MainWindow(QMainWindow):
         quit_action = QAction("&Quit", self)
         quit_action.triggered.connect(self.close)
         file_menu.addAction(quit_action)
+
+        edit_menu = self.menuBar().addMenu("&Edit")
+
+        self.undo_action = QAction(UNDO_LABEL, self)
+        self.undo_action.setShortcut(QKeySequence("Ctrl+Z"))
+        self.undo_action.triggered.connect(self.undo)
+        edit_menu.addAction(self.undo_action)
+
+        self.redo_action = QAction(REDO_LABEL, self)
+        # Spelled out rather than QKeySequence.Redo, which is Ctrl+Y on
+        # Windows and Linux — the vim scroll-up key in the document pane.
+        self.redo_action.setShortcut(QKeySequence("Ctrl+Shift+Z"))
+        self.redo_action.triggered.connect(self.redo)
+        edit_menu.addAction(self.redo_action)
+
+        edit_menu.addSeparator()
+
+        self.show_edit_history_action = QAction("Show Edit &History…", self)
+        self.show_edit_history_action.triggered.connect(self._on_show_edit_history)
+        edit_menu.addAction(self.show_edit_history_action)
 
         view_menu = self.menuBar().addMenu("&View")
 
@@ -927,6 +1016,8 @@ class MainWindow(QMainWindow):
         self._on_viewer_cursor_moved()
 
     def _on_viewer_mode_changed(self, mode: str) -> None:
+        if mode != VimTextViewer.INSERT:
+            self._close_typing_step()
         if mode == VimTextViewer.VISUAL:
             self.vim_mode_label.setText("-- VISUAL --")
         elif mode == VimTextViewer.SEARCH:
@@ -1030,6 +1121,7 @@ class MainWindow(QMainWindow):
 
         self._create_and_apply_new_code(text)
 
+    @_undoable_action("Add and Apply Code", in_document=True)
     def _create_and_apply_new_code(self, text: str) -> None:
         code = self.add_code(text)
         self.code_filter_input.clear()
@@ -1143,7 +1235,7 @@ class MainWindow(QMainWindow):
         box.setWindowTitle("Delete Document")
         box.setText(
             f"Delete “{name}”? Its coded segments will be removed; the codes "
-            "themselves stay in the codebook. This cannot be undone."
+            "themselves stay in the codebook. Edit > Undo brings it back."
         )
         delete_button = box.addButton("Delete", QMessageBox.DestructiveRole)
         cancel_button = box.addButton("Cancel", QMessageBox.RejectRole)
@@ -1291,6 +1383,7 @@ class MainWindow(QMainWindow):
         popup (PySide6 doesn't allow monkeypatching QMenu.exec itself)."""
         return menu.exec(global_pos)
 
+    @_undoable_action("Remove Code", in_document=True)
     def _delete_segment(self, segment_id: int) -> None:
         if self.conn is None:
             return
@@ -1400,14 +1493,31 @@ class MainWindow(QMainWindow):
         dialog = CodeUserFrequencyDialog(rows, self)
         dialog.exec()
 
+    def _on_show_edit_history(self) -> None:
+        if self.conn is None:
+            return
+        dialog = EditHistoryDialog(self.edit_history(), self)
+        dialog.undoRequested.connect(lambda: self._step_from_history_dialog(dialog, self.undo))
+        dialog.redoRequested.connect(lambda: self._step_from_history_dialog(dialog, self.redo))
+        dialog.exec()
+
+    def _step_from_history_dialog(self, dialog: EditHistoryDialog, step) -> None:
+        """Undo or redo for the Edit History dialog, then redraw its list so
+        the edit just undone greys out (or just redone turns back)."""
+        step()
+        dialog.set_rows(self.edit_history())
+
     def _on_show_shortcuts(self) -> None:
         dialog = ShortcutsDialog(self)
         dialog.exec()
 
     def _on_show_preferences(self) -> None:
-        dialog = PreferencesDialog(self._dark_mode, self._font_scale_percent, self)
+        dialog = PreferencesDialog(
+            self._dark_mode, self._font_scale_percent, self._history_limit, self
+        )
         dialog.darkModeToggled.connect(self.set_dark_mode)
         dialog.fontScaleChanged.connect(self.set_font_scale)
+        dialog.historyLimitChanged.connect(self.set_history_limit)
         dialog.changeUsernameRequested.connect(self._on_change_username)
         dialog.exec()
 
@@ -1440,6 +1550,24 @@ class MainWindow(QMainWindow):
         self._apply_theme()
         self._update_font_size_menu()
 
+    @property
+    def history_limit(self) -> int:
+        return self._history_limit
+
+    @staticmethod
+    def _clamp_history_limit(limit: int) -> int:
+        return max(MIN_HISTORY_LIMIT, min(MAX_HISTORY_LIMIT, int(limit)))
+
+    def set_history_limit(self, limit: int) -> None:
+        """Keep at most `limit` undoable steps from now on.
+
+        A project's oldest steps beyond the limit are dropped the next time
+        it records one, not straight away, so passing through a small number
+        on the way to another one doesn't throw history away.
+        """
+        self._history_limit = self._clamp_history_limit(limit)
+        self._settings.setValue(HISTORY_LIMIT_KEY, self._history_limit)
+
     def increase_font_size(self) -> None:
         self.set_font_scale(self._font_scale_percent + FONT_SCALE_STEP_PERCENT)
 
@@ -1455,6 +1583,187 @@ class MainWindow(QMainWindow):
             self._font_scale_percent > MIN_FONT_SCALE_PERCENT
         )
 
+
+    # -- Undo history -------------------------------------------------------
+
+    @contextmanager
+    def _undoable(self, label: str, document_id: int | None = None):
+        """Record everything changed inside the block as one undo step.
+
+        The recording itself happens in the database (see "Undo history" in
+        `db.py`); this only marks where a user action starts and ends.
+        """
+        if self.conn is None:
+            yield
+            return
+        if self._history_depth == 0:
+            self._close_typing_step()
+            db.begin_history_step(self.conn, label, document_id)
+        self._history_depth += 1
+        try:
+            yield
+        finally:
+            self._history_depth -= 1
+            if self._history_depth == 0 and self.conn is not None:
+                db.end_history_step(self.conn, self._history_limit)
+                self._update_undo_actions()
+
+    def _close_typing_step(self) -> None:
+        if not self._typing_step_open:
+            return
+        self._typing_step_open = False
+        if self.conn is not None:
+            db.end_history_step(self.conn, self._history_limit)
+        self._update_undo_actions()
+
+    def undo(self) -> db.HistoryStep | None:
+        """Reverse the most recent change; returns the step undone, if any."""
+        return self._replay_history(db.undo)
+
+    def redo(self) -> db.HistoryStep | None:
+        """Reapply the most recently undone change; returns it, if any."""
+        return self._replay_history(db.redo)
+
+    def _replay_history(self, replay) -> db.HistoryStep | None:
+        if self.conn is None or self._history_depth:
+            return None
+        self.active_viewer.exit_insert_mode()
+        self._close_typing_step()
+        step = replay(self.conn)
+        if step is not None:
+            self._show_after_history_change(step)
+        self._update_undo_actions()
+        return step
+
+    def _show_after_history_change(self, step: db.HistoryStep) -> None:
+        """Bring every pane back in line with the database after undo/redo.
+
+        Anything can have changed — documents, their text, codes, segments —
+        so everything is reloaded. A step made in another document brings
+        that document up, so the user sees what was undone. When the step
+        belongs to the open document (or to none), the document stays as it
+        is on screen: its text is patched in place and neither the cursor
+        nor the viewport moves, the way vim's `u` leaves the view alone.
+        """
+        document_ids = {doc.id for doc in db.list_documents(self.conn)}
+        current_id = self._current_document_id
+        if step.document_id in document_ids:
+            target_id = step.document_id
+        elif current_id in document_ids:
+            target_id = current_id
+        else:
+            target_id = None
+        if self._last_selected_code_id is not None and (
+            db.get_code(self.conn, self._last_selected_code_id) is None
+        ):
+            self._last_selected_code_id = None
+
+        if target_id is not None and target_id == current_id:
+            # Repopulating the list would clear its selection and unload the
+            # document, so it is done with its signals held back.
+            self.document_list.blockSignals(True)
+            try:
+                self._refresh_documents()
+                self._select_document(target_id)
+            finally:
+                self.document_list.blockSignals(False)
+            self._refresh_user_filter()
+            self._patch_open_document_text(db.get_document(self.conn, target_id).content)
+        else:
+            # Repopulating the list clears its selection, which unloads the
+            # document; selecting one again loads its text.
+            self._refresh_documents()
+            self._refresh_user_filter()
+            if target_id is not None:
+                self._select_document(target_id)
+        self._refresh_codes()
+        self._refresh_highlights()
+        self._render_segments_panel()
+
+    def _patch_open_document_text(self, content: str) -> None:
+        """Make the open document's text `content` without moving the view.
+
+        Only the span that differs is replaced, and the cursor (or selection)
+        and both scrollbars are put back exactly where they were.
+        """
+        viewer = self.active_viewer
+        old = viewer.toPlainText()
+        if old == content:
+            return
+        cursor = viewer.textCursor()
+        anchor, position = cursor.anchor(), cursor.position()
+        vertical = viewer.verticalScrollBar().value()
+        horizontal = viewer.horizontalScrollBar().value()
+
+        prefix = 0
+        limit = min(len(old), len(content))
+        while prefix < limit and old[prefix] == content[prefix]:
+            prefix += 1
+        suffix = 0
+        while (
+            suffix < limit - prefix
+            and old[len(old) - 1 - suffix] == content[len(content) - 1 - suffix]
+        ):
+            suffix += 1
+        start = text_offsets.to_qt_position(old, prefix)
+        removed_end = text_offsets.to_qt_position(old, len(old) - suffix)
+        viewer.replace_text(start, removed_end - start, content[prefix : len(content) - suffix])
+
+        length = text_offsets.to_qt_position(content, len(content))
+        cursor = viewer.textCursor()
+        cursor.setPosition(min(anchor, length))
+        cursor.setPosition(min(position, length), QTextCursor.KeepAnchor)
+        viewer.setTextCursor(cursor)
+        # Setting the cursor scrolls to it; put the view back. The bar may
+        # have been past its natural end (after `zt`), so allow for that.
+        viewer._overscroll.allow(vertical)
+        viewer.verticalScrollBar().setValue(vertical)
+        viewer.horizontalScrollBar().setValue(horizontal)
+
+    def edit_history(self) -> list[EditHistoryRow]:
+        """Every recorded edit, newest first, each summed up in a sentence.
+
+        Edits that have been undone (and could be redone) come first, since
+        they were the most recent, flagged as undone.
+        """
+        if self.conn is None:
+            return []
+        self._close_typing_step()
+        steps = db.list_history_steps(self.conn)
+        entries_by_step = {step.id: db.list_history_entries(self.conn, step.id) for step in steps}
+        # Today's names, falling back on what the history recorded for
+        # anything deleted since.
+        code_names, document_names = history_summary.recorded_names(
+            [entries_by_step[step.id] for step in sorted(steps, key=lambda s: s.created_at)]
+        )
+        code_names.update({code.id: code.name for code in db.list_codes(self.conn)})
+        document_names.update({doc.id: doc.name for doc in db.list_documents(self.conn)})
+        rows = []
+        for step in steps:
+            entries = entries_by_step[step.id]
+            rows.append(
+                EditHistoryRow(
+                    when=_format_history_time(step.created_at),
+                    label=step.label,
+                    summary=history_summary.describe_step(
+                        step, entries, code_names, document_names
+                    ),
+                    undone=step.stack == db.HISTORY_REDO,
+                )
+            )
+        return rows
+
+    def _update_undo_actions(self) -> None:
+        undo_step = db.peek_undo(self.conn) if self.conn is not None else None
+        redo_step = db.peek_redo(self.conn) if self.conn is not None else None
+        self.undo_action.setEnabled(undo_step is not None)
+        self.undo_action.setText(
+            f"{UNDO_LABEL} {undo_step.label}" if undo_step is not None else UNDO_LABEL
+        )
+        self.redo_action.setEnabled(redo_step is not None)
+        self.redo_action.setText(
+            f"{REDO_LABEL} {redo_step.label}" if redo_step is not None else REDO_LABEL
+        )
 
     def create_project(self, path: Path) -> None:
         if path.exists():
@@ -1483,6 +1792,7 @@ class MainWindow(QMainWindow):
     def close_project(self) -> None:
         if self.conn is None:
             return
+        self._close_typing_step()
         self.conn.close()
         self.conn = None
         self.project_path = None
@@ -1500,6 +1810,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         self.statusBar().showMessage("No project open")
 
+    @_undoable_action("Import Document")
     def import_document(self, path: Path, *, overwrite: bool = False) -> bool:
         if self.conn is None:
             return False
@@ -1532,6 +1843,7 @@ class MainWindow(QMainWindow):
         self._select_document(doc.id)
         return True
 
+    @_undoable_action("Merge Project")
     def merge_project(
         self,
         other: sqlite3.Connection,
@@ -1563,6 +1875,7 @@ class MainWindow(QMainWindow):
         self._render_segments_panel()
         return result
 
+    @_undoable_action("Add Code")
     def add_code(self, name: str, parent_id: int | None = None) -> Code:
         if self.conn is None:
             raise RuntimeError("No project open")
@@ -1574,6 +1887,7 @@ class MainWindow(QMainWindow):
         self._refresh_codes()
         return code
 
+    @_undoable_action("Rename Code")
     def rename_code(self, code_id: int, name: str) -> Code:
         if self.conn is None:
             raise RuntimeError("No project open")
@@ -1581,6 +1895,7 @@ class MainWindow(QMainWindow):
         self._refresh_codes()
         return code
 
+    @_undoable_action("Edit Code Description")
     def edit_code_description(self, code_id: int, description: str) -> Code:
         if self.conn is None:
             raise RuntimeError("No project open")
@@ -1588,6 +1903,7 @@ class MainWindow(QMainWindow):
         self._refresh_codes()
         return code
 
+    @_undoable_action("Move Code")
     def reparent_code(self, code_id: int, parent_id: int | None) -> Code:
         if self.conn is None:
             raise RuntimeError("No project open")
@@ -1621,6 +1937,7 @@ class MainWindow(QMainWindow):
         self._recolor_descendants(code_id, color_class, color)
         return code
 
+    @_undoable_action("Change Code Color")
     def set_code_base_color(self, code_id: int, color_class: str) -> Code:
         if self.conn is None:
             raise RuntimeError("No project open")
@@ -1670,6 +1987,7 @@ class MainWindow(QMainWindow):
                 db.set_code_color(self.conn, code.id, replacement, replacement)
                 self._recolor_descendants(code.id, replacement, replacement)
 
+    @_undoable_action("Delete Code")
     def delete_code(self, code_id: int) -> None:
         if self.conn is None:
             raise RuntimeError("No project open")
@@ -1679,6 +1997,7 @@ class MainWindow(QMainWindow):
         self._refresh_codes()
         self._refresh_highlights()
 
+    @_undoable_action("Merge Codes")
     def merge_codes(self, keep_id: int, merge_id: int) -> None:
         if self.conn is None:
             raise RuntimeError("No project open")
@@ -1696,6 +2015,7 @@ class MainWindow(QMainWindow):
         self._refresh_highlights()
         self._render_segments_panel()
 
+    @_undoable_action("Delete Document")
     def delete_document(self, document_id: int) -> None:
         """Remove a document along with its coded segments and PDF regions.
 
@@ -1728,6 +2048,7 @@ class MainWindow(QMainWindow):
             current = codes_by_id.get(current.parent_id)
         return False
 
+    @_undoable_action("Apply Code", in_document=True)
     def apply_segment(self, code_id: int, start: int, end: int) -> None:
         if self.conn is None or self._current_document_id is None:
             return
@@ -1750,6 +2071,10 @@ class MainWindow(QMainWindow):
         """
         if self.conn is None or self._current_document_id is None:
             return
+        if not self._typing_step_open and self._history_depth == 0:
+            db.begin_history_step(self.conn, "Edit Text", self._current_document_id)
+            self._typing_step_open = True
+            self._update_undo_actions()
         db.update_document_content(
             self.conn, self._current_document_id, self.active_viewer.toPlainText()
         )
@@ -1909,6 +2234,7 @@ class MainWindow(QMainWindow):
             return range(cursor.selectionStart(), cursor.selectionEnd())
         return range(cursor.position(), cursor.position() + 1)
 
+    @_undoable_action("Create Region", in_document=True)
     def create_region(self, page: int, points) -> db.Region | None:
         """Mark out an area of `page`, outlined by `points`, and select it.
 
@@ -1953,6 +2279,7 @@ class MainWindow(QMainWindow):
         self._refresh_highlights()
         return region
 
+    @_undoable_action("Delete Region", in_document=True)
     def delete_region(self, region_id: int) -> None:
         """Remove a region, its codings, and its marker character."""
         if self.conn is None or self._current_document_id is None:
@@ -2054,6 +2381,7 @@ class MainWindow(QMainWindow):
         self._render_segments_panel()
         return True
 
+    @_undoable_action("Remove Code", in_document=True)
     def _delete_segments_at_cursor(self) -> None:
         if self.conn is None or self._current_document_id is None:
             return
@@ -2070,6 +2398,7 @@ class MainWindow(QMainWindow):
         self._segments_panel_mode = "cursor"
         self._render_segments_panel()
 
+    @_undoable_action("Remove Code", in_document=True)
     def _delete_segments_in_viewer_selection(self) -> None:
         if self.conn is None or self._current_document_id is None:
             return
@@ -2089,6 +2418,7 @@ class MainWindow(QMainWindow):
         self._segments_panel_mode = "cursor"
         self._render_segments_panel()
 
+    @_undoable_action("Remove Code", in_document=True)
     def _remove_code_from_viewer_selection(self, code_id: int) -> None:
         """Delete only `code_id`'s segment(s) touching the viewer's current
         cursor/selection, leaving any other simultaneously-applied codes on
@@ -2157,6 +2487,7 @@ class MainWindow(QMainWindow):
         reopen later, so it stays out of the recent-projects list.
         """
         if self.conn is not None:
+            self._close_typing_step()
             self.conn.close()
         self.conn = conn
         self.project_path = path
@@ -2755,6 +3086,8 @@ class MainWindow(QMainWindow):
         self.export_codebook_action.setEnabled(has_project)
         self.export_code_frequency_menu.setEnabled(has_project)
         self.close_project_action.setEnabled(has_project)
+        self.show_edit_history_action.setEnabled(has_project)
+        self._update_undo_actions()
         self.code_frequency_action.setEnabled(has_project)
         self.code_user_frequency_action.setEnabled(has_project)
         self.project_section_action.setText(

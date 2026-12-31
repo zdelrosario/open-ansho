@@ -18,6 +18,8 @@ SHORTCUT_SECTIONS = [
             ("Esc", "Return focus to the text pane (from any other pane)"),
             ("Ctrl++", "Increase the application font size by 25%"),
             ("Ctrl+-", "Decrease the application font size by 25%"),
+            ("Ctrl+Z", "Undo the last change to coding, the codebook or documents (Edit menu); in a text field, undoes typing there instead"),
+            ("Ctrl+Shift+Z", "Redo the last undone change (Edit menu)"),
         ],
     ),
     (
@@ -26,6 +28,8 @@ SHORTCUT_SECTIONS = [
             ("Up / Down", "Cycle the matched/highlighted code (with a selection)"),
             ("Enter", "Apply the current code to the selection"),
             ("x", "Delete segment(s) at the cursor, or in the visual selection"),
+            ("u", "Undo the last change (same as Edit > Undo)"),
+            ("Ctrl+R", "Redo the last undone change (same as Edit > Redo)"),
             ("Right-click", "Show the standard menu, plus \"Delete Segment\" over a coded span"),
             ("c", "Jump to the next coded segment (selected users only)"),
             ("C", "Jump to the previous coded segment (selected users only)"),
@@ -53,7 +57,7 @@ SHORTCUT_SECTIONS = [
     (
         "Insert mode",
         [
-            ("Esc", "Return to normal mode"),
+            ("Esc", "Return to normal mode; everything typed since entering insert mode undoes as one change"),
             ("(button)", "The Insert Mode button below the text pane also toggles it"),
         ],
     ),
@@ -97,6 +101,13 @@ SHORTCUT_SECTIONS = [
                 "New child code, rename, edit description, \"Unparent (move to top level)\", "
                 "assign base color, merge, delete",
             ),
+        ],
+    ),
+    (
+        "Edit History dialog",
+        [
+            ("Ctrl+Z", "Undo the newest edit not yet undone (same as the Undo button)"),
+            ("Ctrl+Shift+Z", "Redo the most recently undone edit (same as the Redo button)"),
         ],
     ),
     (
