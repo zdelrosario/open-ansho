@@ -82,12 +82,25 @@ class VimTextNavigation:
         """True right after f/F, while the next keypress is still owed as its target char."""
         return self._pending_find is not None
 
-    def exit_visual_mode(self) -> None:
+    def exit_visual_mode(self, onto_last_selected: bool = False) -> None:
+        """Leave visual mode, dropping the selection.
+
+        By default the cursor stays where it is. With `onto_last_selected`
+        (what Esc and `v` pass), a selection extended rightward instead
+        leaves the cursor on its last character: such a selection ends just
+        before the cursor, and the block cursor is drawn on that last
+        character (an `f` target, say). Landing there, as vim does, means a
+        fresh `v` starts from the character the user saw the cursor on,
+        rather than silently from the one after it.
+        """
         if self.mode != self.VISUAL:
             return
         self.mode = self.NORMAL
         cursor = self.textCursor()
+        rightward = cursor.hasSelection() and cursor.position() == cursor.selectionEnd()
         cursor.clearSelection()
+        if onto_last_selected and rightward:
+            cursor.movePosition(QTextCursor.PreviousCharacter)  # a whole emoji
         self.setTextCursor(cursor)
         self.modeChanged.emit(self.mode)
 
@@ -176,7 +189,7 @@ class VimTextNavigation:
         if key == Qt.Key_Escape:
             self._pending_g = False
             self._pending_z = False
-            self.exit_visual_mode()
+            self.exit_visual_mode(onto_last_selected=True)
             event.accept()
             return
 
@@ -343,7 +356,7 @@ class VimTextNavigation:
 
     def _toggle_visual_mode(self) -> None:
         if self.mode == self.VISUAL:
-            self.exit_visual_mode()
+            self.exit_visual_mode(onto_last_selected=True)
         else:
             self._enter_visual_mode()
 

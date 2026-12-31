@@ -855,6 +855,27 @@ def test_visual_mode_f_extends_selection(qtbot):
     assert viewer.textCursor().selectedText() == "Hello frustrating w"
 
 
+def test_escape_after_visual_f_leaves_cursor_on_the_match(qtbot):
+    viewer = _make_viewer(qtbot, "Hello frustrating world.")
+    viewer.setFocus()
+
+    QTest.keyClick(viewer, Qt.Key_V)
+    QTest.keyClick(viewer, Qt.Key_F)
+    QTest.keyClicks(viewer, "w")
+    QTest.keyClick(viewer, Qt.Key_Escape)
+
+    assert viewer.mode == VimTextViewer.NORMAL
+    assert not viewer.textCursor().hasSelection()
+    assert viewer.textCursor().position() == 18  # the "w"
+    assert _highlighted_span(viewer) == (18, 19)
+
+    # A fresh selection starts from the matched character, including it.
+    QTest.keyClick(viewer, Qt.Key_V)
+    for _ in range(3):
+        QTest.keyClick(viewer, Qt.Key_L)
+    assert viewer.textCursor().selectedText() == "wor"
+
+
 def test_visual_mode_repeated_f_does_not_skip_an_adjacent_match(qtbot):
     viewer = _make_viewer(qtbot, "a bb c")
     viewer.setFocus()
