@@ -59,6 +59,31 @@ CREATE TABLE IF NOT EXISTS regions (
     created_by TEXT,
     created_at TEXT NOT NULL
 );
+
+-- Undo/redo history; see the "Undo history" section below.
+CREATE TABLE IF NOT EXISTS history_steps (
+    id INTEGER PRIMARY KEY,
+    stack TEXT NOT NULL,
+    label TEXT NOT NULL,
+    document_id INTEGER,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS history_entries (
+    seq INTEGER PRIMARY KEY,
+    step_id INTEGER NOT NULL,
+    target TEXT,
+    statement TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS history_entries_step ON history_entries (step_id);
+
+CREATE TABLE IF NOT EXISTS history_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    recording_step INTEGER
+);
+
+INSERT OR IGNORE INTO history_state (id) VALUES (1);
 """
 
 
@@ -177,6 +202,10 @@ def connect_copy(path: str | Path) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     _migrate(conn)
+    _install_history_triggers(conn)
+    # A step left open by a crash would otherwise keep recording into itself
+    # forever; what it already recorded stays undoable.
+    conn.execute("UPDATE history_state SET recording_step = NULL")
     conn.commit()
 
 
@@ -597,3 +626,269 @@ def update_region_offset(
 def delete_region(conn: sqlite3.Connection, region_id: int) -> None:
     conn.execute("DELETE FROM regions WHERE id = ?", (region_id,))
     conn.commit()
+
+
+# -- Undo history ------------------------------------------------------------
+#
+# Every change to the project's data is recorded as the SQL statement that
+# reverses it, by triggers on the tables below, so no write path (the UI, a
+# project merge, a cascade) can change data without leaving a way back. The
+# log lives in the project file itself, which is what lets undo survive
+# closing and reopening the project.
+#
+# Statements are grouped into *steps*, one per user action: the UI opens a
+# step with `begin_history_step`, makes its changes through the ordinary
+# functions above, and closes it with `end_history_step`. The triggers record
+# only while a step is open (`history_state.recording_step`), so housekeeping
+# writes made outside one (migrations, recoloring on open) aren't undoable.
+#
+# Undoing a step replays its statements newest first. The triggers are still
+# live while that happens, recording into a fresh step on the redo stack, so
+# redo is just undo run the other way. Foreign keys are switched off for the
+# replay: every row a cascade touched was logged as its own statement, so
+# letting the cascade fire again would delete rows twice, and order no longer
+# matters once nothing is checked mid-replay.
+
+HISTORY_TABLES = ("documents", "codes", "segments", "regions")
+HISTORY_UNDO = "undo"
+HISTORY_REDO = "redo"
+DEFAULT_HISTORY_LIMIT = 100
+
+
+@dataclass(frozen=True)
+class HistoryStep:
+    id: int
+    stack: str
+    label: str
+    # The document the step was made in, when it was made in one, so the UI
+    # can bring that document back up to show what was undone.
+    document_id: int | None
+    created_at: str
+
+
+def _install_history_triggers(conn: sqlite3.Connection) -> None:
+    """(Re)create the triggers that log each change's inverse.
+
+    Rebuilt on every connect from the tables' actual columns, so a column
+    `_migrate` adds is covered without the triggers needing a migration of
+    their own.
+    """
+    for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'history\\_%' ESCAPE '\\'"
+    ).fetchall():
+        conn.execute(f'DROP TRIGGER "{row["name"]}"')
+
+    step = "(SELECT recording_step FROM history_state)"
+    recording = f"{step} IS NOT NULL"
+    for table in HISTORY_TABLES:
+        columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
+        conn.execute(
+            f"""
+            CREATE TRIGGER history_{table}_insert AFTER INSERT ON {table}
+            WHEN {recording}
+            BEGIN
+                INSERT INTO history_entries (step_id, target, statement)
+                VALUES ({step}, NULL, 'DELETE FROM {table} WHERE id = ' || new.id);
+            END
+            """
+        )
+        values = " || ', ' || ".join(f"quote(old.{column})" for column in columns)
+        conn.execute(
+            f"""
+            CREATE TRIGGER history_{table}_delete AFTER DELETE ON {table}
+            WHEN {recording}
+            BEGIN
+                INSERT INTO history_entries (step_id, target, statement)
+                VALUES (
+                    {step}, NULL,
+                    'INSERT INTO {table} ({", ".join(columns)}) VALUES (' || {values} || ')'
+                );
+            END
+            """
+        )
+        # One trigger per column, so editing a document's text logs only the
+        # old text and not, say, its PDF bytes alongside.
+        for column in columns:
+            if column == "id":
+                continue
+            conn.execute(
+                f"""
+                CREATE TRIGGER history_{table}_update_{column}
+                AFTER UPDATE OF {column} ON {table}
+                WHEN {recording} AND old.{column} IS NOT new.{column}
+                BEGIN
+                    INSERT INTO history_entries (step_id, target, statement)
+                    VALUES (
+                        {step}, '{table}.{column}:' || old.id,
+                        'UPDATE {table} SET {column} = ' || quote(old.{column})
+                            || ' WHERE id = ' || old.id
+                    );
+                END
+                """
+            )
+
+
+def _history_step_from_row(row) -> HistoryStep | None:
+    return HistoryStep(**row) if row else None
+
+
+def history_recording_step(conn: sqlite3.Connection) -> int | None:
+    return conn.execute("SELECT recording_step FROM history_state").fetchone()[0]
+
+
+def begin_history_step(
+    conn: sqlite3.Connection, label: str, document_id: int | None = None
+) -> int:
+    """Start recording changes into a new undo step named `label`."""
+    if history_recording_step(conn) is not None:
+        raise RuntimeError("A history step is already open")
+    cur = conn.execute(
+        "INSERT INTO history_steps (stack, label, document_id, created_at) VALUES (?, ?, ?, ?)",
+        (HISTORY_UNDO, label, document_id, _now()),
+    )
+    conn.execute("UPDATE history_state SET recording_step = ?", (cur.lastrowid,))
+    conn.commit()
+    return cur.lastrowid
+
+
+def end_history_step(conn: sqlite3.Connection, limit: int = DEFAULT_HISTORY_LIMIT) -> None:
+    """Stop recording, and file the step on the undo stack if it changed anything.
+
+    A step that changed something also empties the redo stack, the way any
+    editor's does: what was undone no longer follows on from the present.
+    """
+    step_id = history_recording_step(conn)
+    if step_id is None:
+        return
+    conn.execute("UPDATE history_state SET recording_step = NULL")
+    if _history_entry_count(conn, step_id) == 0:
+        _delete_history_steps(conn, [step_id])
+    else:
+        _compact_history_step(conn, step_id)
+        redo_ids = [
+            row[0]
+            for row in conn.execute(
+                "SELECT id FROM history_steps WHERE stack = ?", (HISTORY_REDO,)
+            )
+        ]
+        _delete_history_steps(conn, redo_ids)
+        _prune_history_stack(conn, HISTORY_UNDO, limit)
+    conn.commit()
+
+
+def _history_entry_count(conn: sqlite3.Connection, step_id: int) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM history_entries WHERE step_id = ?", (step_id,)
+    ).fetchone()[0]
+
+
+def _compact_history_step(conn: sqlite3.Connection, step_id: int) -> None:
+    """Keep only the first logged value of each column a step changed.
+
+    Replayed newest first, the oldest entry for a column runs last and has
+    the final word, so the later ones are dead weight — and a burst of typing
+    in insert mode would otherwise store the whole document once per key.
+    """
+    conn.execute(
+        """
+        DELETE FROM history_entries
+        WHERE step_id = ? AND target IS NOT NULL AND seq NOT IN (
+            SELECT MIN(seq) FROM history_entries
+            WHERE step_id = ? AND target IS NOT NULL
+            GROUP BY target
+        )
+        """,
+        (step_id, step_id),
+    )
+
+
+def _delete_history_steps(conn: sqlite3.Connection, step_ids: list[int]) -> None:
+    for step_id in step_ids:
+        conn.execute("DELETE FROM history_entries WHERE step_id = ?", (step_id,))
+        conn.execute("DELETE FROM history_steps WHERE id = ?", (step_id,))
+
+
+def _prune_history_stack(conn: sqlite3.Connection, stack: str, limit: int) -> None:
+    stale = [
+        row[0]
+        for row in conn.execute(
+            "SELECT id FROM history_steps WHERE stack = ? ORDER BY id DESC LIMIT -1 OFFSET ?",
+            (stack, max(limit, 0)),
+        )
+    ]
+    _delete_history_steps(conn, stale)
+
+
+def peek_undo(conn: sqlite3.Connection) -> HistoryStep | None:
+    """The step `undo` would reverse next, if any."""
+    return _top_of_stack(conn, HISTORY_UNDO)
+
+
+def peek_redo(conn: sqlite3.Connection) -> HistoryStep | None:
+    """The step `redo` would reapply next, if any."""
+    return _top_of_stack(conn, HISTORY_REDO)
+
+
+def _top_of_stack(conn: sqlite3.Connection, stack: str) -> HistoryStep | None:
+    row = conn.execute(
+        "SELECT * FROM history_steps WHERE stack = ? ORDER BY id DESC LIMIT 1", (stack,)
+    ).fetchone()
+    return _history_step_from_row(row)
+
+
+def count_history_steps(conn: sqlite3.Connection, stack: str) -> int:
+    return conn.execute(
+        "SELECT COUNT(*) FROM history_steps WHERE stack = ?", (stack,)
+    ).fetchone()[0]
+
+
+def undo(conn: sqlite3.Connection) -> HistoryStep | None:
+    """Reverse the newest undo step, moving it to the redo stack.
+
+    Returns the step that was undone, or None when there was nothing to undo.
+    """
+    return _replay_top(conn, HISTORY_UNDO, HISTORY_REDO)
+
+
+def redo(conn: sqlite3.Connection) -> HistoryStep | None:
+    """Reapply the newest redo step, moving it back to the undo stack."""
+    return _replay_top(conn, HISTORY_REDO, HISTORY_UNDO)
+
+
+def _replay_top(conn: sqlite3.Connection, source: str, destination: str) -> HistoryStep | None:
+    if history_recording_step(conn) is not None:
+        raise RuntimeError("Cannot undo or redo while a history step is open")
+    step = _top_of_stack(conn, source)
+    if step is None:
+        return None
+    statements = [
+        row[0]
+        for row in conn.execute(
+            "SELECT statement FROM history_entries WHERE step_id = ? ORDER BY seq DESC",
+            (step.id,),
+        )
+    ]
+    # PRAGMA foreign_keys is a no-op inside a transaction, so settle any
+    # pending one first.
+    conn.commit()
+    conn.execute("PRAGMA foreign_keys = OFF")
+    try:
+        cur = conn.execute(
+            "INSERT INTO history_steps (stack, label, document_id, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (destination, step.label, step.document_id, _now()),
+        )
+        replayed_id = cur.lastrowid
+        conn.execute("UPDATE history_state SET recording_step = ?", (replayed_id,))
+        for statement in statements:
+            conn.execute(statement)
+        conn.execute("UPDATE history_state SET recording_step = NULL")
+        _delete_history_steps(conn, [step.id])
+        _compact_history_step(conn, replayed_id)
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys = ON")
+    return step
