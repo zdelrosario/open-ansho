@@ -1,3 +1,4 @@
+import pytest
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent, QTextCursor
 from PySide6.QtTest import QTest
@@ -995,3 +996,193 @@ def test_block_cursor_stays_inside_a_leftward_visual_selection(qtbot):
     cursor = viewer.textCursor()
     assert (cursor.selectionStart(), cursor.selectionEnd()) == (2, 5)
     assert _highlighted_span(viewer) == (2, 5)
+
+
+def _make_wrapped_viewer(qtbot):
+    """A short pane over paragraphs that each wrap to several display lines."""
+    words = " ".join(["word"] * 80)
+    viewer = VimTextViewer()
+    qtbot.addWidget(viewer)
+    viewer.resize(300, 200)
+    viewer.setPlainText("\n".join(f"P{i} {words}" for i in range(60)))
+    viewer.show()
+    qtbot.waitExposed(viewer)
+    viewer.setFocus()
+    return viewer
+
+
+def _put_cursor_in_paragraph(viewer, paragraph, offset=20):
+    cursor = viewer.textCursor()
+    cursor.setPosition(viewer.document().findBlockByNumber(paragraph).position() + offset)
+    viewer.setTextCursor(cursor)
+    viewer.centerCursor()
+
+
+def _cursor_line_start(viewer):
+    cursor = viewer.textCursor()
+    block = cursor.block()
+    line = block.layout().lineForTextPosition(cursor.position() - block.position())
+    return block.position() + line.textStart()
+
+
+def test_zt_puts_cursor_line_at_top_when_paragraphs_wrap(qtbot):
+    # The scrollbar counts wrapped display lines, not paragraphs, so a zt that
+    # scrolled to the paragraph number left the cursor far below the top.
+    viewer = _make_wrapped_viewer(qtbot)
+    for paragraph in (10, 30, 59):
+        _put_cursor_in_paragraph(viewer, paragraph)
+        position_before = viewer.textCursor().position()
+
+        QTest.keyClick(viewer, Qt.Key_Z)
+        QTest.keyClick(viewer, Qt.Key_T)
+
+        assert viewer._visible_lines()[0][0] == _cursor_line_start(viewer)
+        assert viewer.textCursor().position() == position_before
+
+
+def test_zt_puts_a_later_wrapped_line_of_a_paragraph_at_top(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 20, offset=200)  # a few lines into the paragraph
+
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_T)
+
+    assert viewer._visible_lines()[0][0] == _cursor_line_start(viewer)
+
+
+def test_zb_puts_cursor_line_at_bottom_when_paragraphs_wrap(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30)
+
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_B)
+
+    assert viewer._visible_lines()[-1][0] == _cursor_line_start(viewer)
+
+
+@pytest.mark.parametrize("modifier", [Qt.ControlModifier, Qt.MetaModifier])
+def test_ctrl_e_and_ctrl_y_scroll_one_line_without_moving_cursor(qtbot, modifier):
+    # Qt on macOS reports the physical Ctrl key as MetaModifier, so both count.
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30)
+    scrollbar = viewer.verticalScrollBar()
+    position_before = viewer.textCursor().position()
+    value_before = scrollbar.value()
+
+    QTest.keyClick(viewer, Qt.Key_E, modifier)
+    assert scrollbar.value() == value_before + 1
+    assert viewer.textCursor().position() == position_before
+
+    QTest.keyClick(viewer, Qt.Key_Y, modifier)
+    QTest.keyClick(viewer, Qt.Key_Y, modifier)
+    assert scrollbar.value() == value_before - 1
+    assert viewer.textCursor().position() == position_before
+    assert not viewer.textCursor().hasSelection()
+
+
+def _press_until(viewer, key, done, limit=200):
+    for _ in range(limit):
+        if done():
+            return
+        QTest.keyClick(viewer, key, Qt.ControlModifier)
+    raise AssertionError("never reached the expected state")
+
+
+def test_ctrl_e_pushes_the_cursor_down_once_its_line_reaches_the_top(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30, offset=17)
+    position_before = viewer.textCursor().position()
+    column_x = viewer.cursorRect().left()
+
+    # The cursor stays where it is while its line is still on screen...
+    _press_until(viewer, Qt.Key_E, lambda: viewer.cursorRect().top() <= 1)
+    assert viewer.textCursor().position() == position_before
+
+    # ...then rides the top edge, keeping its column, as scrolling continues.
+    for _ in range(3):
+        QTest.keyClick(viewer, Qt.Key_E, Qt.ControlModifier)
+        lines = viewer._visible_lines()
+        assert _cursor_line_start(viewer) == lines[0][0]
+        assert abs(viewer.cursorRect().left() - column_x) <= viewer.fontMetrics().horizontalAdvance("w")
+    assert viewer.textCursor().position() > position_before
+
+
+def test_ctrl_y_pushes_the_cursor_up_once_its_line_reaches_the_bottom(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30, offset=17)
+    position_before = viewer.textCursor().position()
+    height = viewer.viewport().height()
+    line_height = viewer.fontMetrics().lineSpacing()
+
+    _press_until(
+        viewer, Qt.Key_Y, lambda: viewer.cursorRect().bottom() + line_height > height
+    )
+    assert viewer.textCursor().position() == position_before
+
+    for _ in range(3):
+        QTest.keyClick(viewer, Qt.Key_Y, Qt.ControlModifier)
+        assert _cursor_line_start(viewer) == viewer._visible_lines()[-1][0]
+    assert viewer.textCursor().position() < position_before
+
+
+def test_ctrl_e_in_visual_mode_extends_the_selection_with_the_pushed_cursor(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30, offset=17)
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_T)
+    QTest.keyClick(viewer, Qt.Key_V)
+    anchor = viewer.textCursor().anchor()
+
+    QTest.keyClick(viewer, Qt.Key_E, Qt.ControlModifier)
+
+    assert viewer.textCursor().anchor() == anchor
+    assert viewer.textCursor().position() > anchor
+
+
+def _make_short_lines_viewer(qtbot):
+    viewer = VimTextViewer()
+    qtbot.addWidget(viewer)
+    viewer.resize(300, 200)
+    viewer.setPlainText("\n".join(f"line {i}" for i in range(60)))
+    viewer.show()
+    qtbot.waitExposed(viewer)
+    viewer.setFocus()
+    return viewer
+
+
+def test_zt_reaches_the_top_for_the_last_lines_of_the_document(qtbot):
+    # The last few lines sit below where the scroll range normally ends, so
+    # zt has to scroll past it (as vim does) to put one of them at the top.
+    viewer = _make_short_lines_viewer(qtbot)
+    for line in (55, 59):
+        cursor = viewer.textCursor()
+        cursor.setPosition(viewer.document().findBlockByNumber(line).position())
+        viewer.setTextCursor(cursor)
+
+        QTest.keyClick(viewer, Qt.Key_Z)
+        QTest.keyClick(viewer, Qt.Key_T)
+
+        assert viewer.firstVisibleBlock().blockNumber() == line
+        assert viewer._visible_lines()[0][0] == _cursor_line_start(viewer)
+
+
+def test_the_room_past_the_end_goes_away_once_scrolled_back(qtbot):
+    viewer = _make_short_lines_viewer(qtbot)
+    scrollbar = viewer.verticalScrollBar()
+    natural_maximum = scrollbar.maximum()
+    cursor = viewer.textCursor()
+    cursor.setPosition(viewer.document().findBlockByNumber(57).position())
+    viewer.setTextCursor(cursor)
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_T)
+    assert scrollbar.maximum() > natural_maximum
+
+    # A resize recomputes the range; the overscrolled view stays put.
+    viewer.resize(300, 210)
+    assert viewer.firstVisibleBlock().blockNumber() == 57
+
+    scrollbar.setValue(0)
+    assert scrollbar.maximum() <= natural_maximum + 1
+    scrollbar.setValue(scrollbar.maximum() + 100)
+    assert scrollbar.value() == scrollbar.maximum()
+    assert viewer.firstVisibleBlock().blockNumber() < 57

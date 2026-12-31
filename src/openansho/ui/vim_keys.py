@@ -15,6 +15,10 @@ A host must be a QWidget that provides:
   `(start position, top, bottom)` in viewport pixels), `_scroll_current_line_to_top()`,
   `_scroll_current_line_to_bottom()` and `_scroll_viewport_lines(delta)` —
   the motions whose meaning depends on how the pane lays its content out.
+- `_cursor_rect(position=None)` (the viewport rectangle of the character at
+  `position`, the cursor's by default) and `_position_at(point)` (the
+  position of the character under a viewport point, or None) — what keeps
+  the cursor on screen as Ctrl+E/Ctrl+Y scroll it away.
 - `modeChanged`, `searchTextChanged` and `searchMatchChanged` signals. They are declared on each
   host rather than here because PySide only registers a Signal declared on a
   QObject subclass.
@@ -31,7 +35,7 @@ from __future__ import annotations
 
 import re
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPointF, Qt
 from PySide6.QtGui import QGuiApplication, QTextCursor
 
 from openansho import text_offsets
@@ -229,13 +233,20 @@ class VimTextNavigation:
         self._pending_g = False
         self._pending_z = False
 
-        if key == Qt.Key_E and event.modifiers() & Qt.ControlModifier:
+        # On macOS Qt reports the physical Ctrl key as MetaModifier (and Cmd as
+        # ControlModifier), so accept either, or Ctrl+E would fall through to
+        # the plain `e` motion and move the cursor instead of scrolling.
+        control = bool(event.modifiers() & (Qt.ControlModifier | Qt.MetaModifier))
+
+        if key == Qt.Key_E and control:
             self._scroll_viewport_lines(1)
+            self._keep_cursor_in_viewport()
             event.accept()
             return
 
-        if key == Qt.Key_Y and event.modifiers() & Qt.ControlModifier:
+        if key == Qt.Key_Y and control:
             self._scroll_viewport_lines(-1)
+            self._keep_cursor_in_viewport()
             event.accept()
             return
 
@@ -609,6 +620,35 @@ class VimTextNavigation:
             closest = min(lines, key=lambda line: abs((line[1] + line[2]) / 2 - middle))
             self._set_position(closest[0])
 
+
+    def _keep_cursor_in_viewport(self) -> None:
+        """After Ctrl+E/Ctrl+Y: if the scroll took the cursor's line out of view,
+        move the cursor onto the nearest edge line that is still wholly shown.
+
+        As in vim, the cursor stays put while its line is on screen, and is
+        only pushed along once the line would leave it. It keeps its
+        horizontal place where the edge line reaches that far, and otherwise
+        lands on the line's start.
+        """
+        height = self.viewport().height()
+        rect = self._cursor_rect()
+        if rect.height() <= 0 or (rect.top() >= 0 and rect.bottom() <= height):
+            return
+        lines = self._visible_lines()
+        if not lines:
+            return
+        if rect.top() < 0:
+            start, top, bottom = min(lines, key=lambda line: line[1])
+        else:
+            start, top, bottom = max(lines, key=lambda line: line[2])
+        target = self._position_at(QPointF(rect.left(), (top + bottom) / 2))
+        if target is not None:
+            landed = self._cursor_rect(target)
+            # A point past the end of a short line can resolve to a character
+            # on another line; only keep it if it is on the edge line itself.
+            if not (landed.top() < bottom and landed.bottom() > top):
+                target = None
+        self._set_position(start if target is None else target)
 
     def _find_char(self, char: str, direction: int) -> None:
         """Handle the `f`/`F` motions: jump to the next/previous occurrence

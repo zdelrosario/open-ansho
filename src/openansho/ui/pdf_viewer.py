@@ -45,6 +45,7 @@ from PySide6.QtWidgets import (
 
 from openansho import pdf_extract
 from openansho.ui.highlight_paint import paint_diagonal_stripes
+from openansho.ui.overscroll import Overscroll
 from openansho.ui.vim_keys import VimTextNavigation
 
 PAGE_GAP_PX = 12
@@ -134,6 +135,7 @@ class PdfViewer(VimTextNavigation, QAbstractScrollArea):
         self.viewport().setCursor(Qt.IBeamCursor)
 
         self._init_vim_state()
+        self._overscroll = Overscroll(self.verticalScrollBar())
         self._source: pdf_extract.PdfPageSource | None = None
         self._text_map: pdf_extract.PdfTextMap | None = None
         self._document = QTextDocument(self)
@@ -526,6 +528,15 @@ class PdfViewer(VimTextNavigation, QAbstractScrollArea):
                 (whole if rect.top() >= 0 and rect.bottom() <= height else partial).append(entry)
         return whole or partial
 
+    def _position_at(self, point: QPointF) -> int | None:
+        """Content offset of the character under viewport `point`, if on a page."""
+        if self._text_map is None:
+            return None
+        page = self.page_at(point.toPoint())
+        if page is None:
+            return None
+        return self._text_map.offset_at(page, self.to_page_point(page, point.toPoint()))
+
     def _line_height(self) -> int:
         rect = self._cursor_rect()
         return max(int(rect.height()), 1) if not rect.isEmpty() else 16
@@ -534,7 +545,10 @@ class PdfViewer(VimTextNavigation, QAbstractScrollArea):
         rect = self._cursor_rect()
         if rect.isEmpty():
             return
-        self.verticalScrollBar().setValue(int(self._scroll_offset().y() + rect.top()))
+        target = int(self._scroll_offset().y() + rect.top())
+        # One of the last few lines needs room past the end of the document.
+        self._overscroll.allow(target)
+        self.verticalScrollBar().setValue(target)
 
     def _scroll_current_line_to_bottom(self) -> None:
         rect = self._cursor_rect()

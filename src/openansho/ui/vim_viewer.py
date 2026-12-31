@@ -2,11 +2,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from PySide6.QtCore import QRect, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QTextEdit
 
 from openansho.ui.highlight_paint import paint_diagonal_stripes
+from openansho.ui.overscroll import Overscroll
 from openansho.ui.vim_keys import VimTextNavigation
 
 STRIPE_WIDTH_IN_CHARS = 2
@@ -73,6 +74,7 @@ class VimTextViewer(VimTextNavigation, QPlainTextEdit):
         self.setCursorWidth(0)  # we render our own block cursor instead
 
         self._init_vim_state()
+        self._overscroll = Overscroll(self.verticalScrollBar())
         self._code_highlights: list[CodeHighlight] = []
         self._suspend_edit_tracking = False
 
@@ -191,16 +193,67 @@ class VimTextViewer(VimTextNavigation, QPlainTextEdit):
         return whole or partial
 
     
+    def _cursor_rect(self, position: int | None = None) -> QRectF:
+        """Viewport rectangle of the character at `position` (the cursor's by default)."""
+        if position is None:
+            return QRectF(self.cursorRect())
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(position)
+        return QRectF(self.cursorRect(cursor))
+
+    def _position_at(self, point: QPointF) -> int | None:
+        """Position of the character under viewport `point`."""
+        return self.cursorForPosition(point.toPoint()).position()
+
+    def _cursor_display_line(self) -> int:
+        """The scrollbar value that puts the cursor's display line at the top.
+
+        The scrollbar counts display lines (a wrapped paragraph is several),
+        not blocks, so this is the block's first line number plus the
+        cursor's line within the block.
+        """
+        cursor = self.textCursor()
+        block = cursor.block()
+        line = block.layout().lineForTextPosition(cursor.position() - block.position())
+        return block.firstLineNumber() + max(line.lineNumber(), 0)
+
     def _scroll_current_line_to_top(self) -> None:
         """Handle zt: scroll the viewport so the cursor's line is at the top, without moving the cursor."""
-        self.verticalScrollBar().setValue(self.textCursor().blockNumber())
+        scrollbar = self.verticalScrollBar()
+        # Scrolling lays out blocks that come into view, which can change the
+        # line count above the cursor (blocks never shown count as one line),
+        # so settle on a value that still holds once the layout catches up.
+        # One of the last few lines needs room past the end of the document.
+        for _ in range(3):
+            target = self._cursor_display_line()
+            if scrollbar.value() == target:
+                break
+            self._overscroll.allow(target)
+            scrollbar.setValue(target)
 
     def _scroll_current_line_to_bottom(self) -> None:
         """Handle zb: scroll the viewport so the cursor's line is at the bottom, without moving the cursor."""
-        block_number = self.textCursor().blockNumber()
-        line_height = max(self.fontMetrics().height(), 1)
-        visible_lines = max(self.viewport().height() // line_height, 1)
-        self.verticalScrollBar().setValue(max(block_number - visible_lines + 1, 0))
+        self._scroll_current_line_to_top()
+        scrollbar = self.verticalScrollBar()
+        height = self.viewport().height()
+        line_height = max(self.fontMetrics().lineSpacing(), 1)
+        # Each scrollbar step is one display line; lines above that were never
+        # shown may turn out taller once laid out, so nudge until it fits.
+        scrollbar.setValue(scrollbar.value() - int((height - self.cursorRect().bottom()) // line_height))
+        for _ in range(50):
+            if self.cursorRect().bottom() > height and scrollbar.value() < scrollbar.maximum():
+                scrollbar.setValue(scrollbar.value() + 1)
+            elif (
+                self.cursorRect().bottom() + line_height <= height
+                and scrollbar.value() > 0
+                and self.cursorRect().top() > 0
+            ):
+                scrollbar.setValue(scrollbar.value() - 1)
+                if self.cursorRect().bottom() > height:
+                    scrollbar.setValue(scrollbar.value() + 1)
+                    break
+            else:
+                break
 
     def center_range(self, start: int, end: int) -> None:
         """Scroll so the span [start, end) sits in the vertical middle of the pane.
