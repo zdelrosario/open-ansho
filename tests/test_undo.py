@@ -1,5 +1,7 @@
 """Undo and redo: the history log in the project file, and the window's use of it."""
 
+import dataclasses
+
 import pytest
 from PySide6.QtCore import QSettings, Qt
 from PySide6.QtTest import QTest
@@ -93,7 +95,12 @@ def test_undoing_a_document_delete_restores_its_cascaded_segments_and_regions():
     assert db.list_all_segments(conn) == []
 
     db.undo(conn)
-    assert db.get_document(conn, doc.id) == doc
+    # Restoring the document's codings counts as an edit, so only its last
+    # edit date may differ.
+    restored = db.get_document(conn, doc.id)
+    assert dataclasses.replace(restored, updated_at=None) == dataclasses.replace(
+        doc, updated_at=None
+    )
     assert db.list_all_segments(conn) == [segment]
     assert db.list_regions_for_document(conn, doc.id) == [region]
 

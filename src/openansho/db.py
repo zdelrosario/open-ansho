@@ -22,7 +22,8 @@ CREATE TABLE IF NOT EXISTS documents (
     content TEXT NOT NULL,
     created_at TEXT NOT NULL,
     kind TEXT,
-    source_data BLOB
+    source_data BLOB,
+    updated_at TEXT
 );
 
 CREATE TABLE IF NOT EXISTS codes (
@@ -101,6 +102,9 @@ class Document:
     # `_migrate` adds the columns as NULL) still builds a Document.
     kind: str | None = None
     source_data: bytes | None = None
+    # When the document's text or its coding last changed; kept current by
+    # the triggers `_install_touch_triggers` creates, not by Python.
+    updated_at: str | None = None
 
     @property
     def is_pdf(self) -> bool:
@@ -207,6 +211,7 @@ def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     _migrate(conn)
     _install_history_triggers(conn)
+    _install_touch_triggers(conn)
     # A step left open by a crash would otherwise keep recording into itself
     # forever; what it already recorded stays undoable.
     conn.execute("UPDATE history_state SET recording_step = NULL")
@@ -241,6 +246,65 @@ def _migrate(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE documents ADD COLUMN kind TEXT")
     if "source_data" not in document_columns:
         conn.execute("ALTER TABLE documents ADD COLUMN source_data BLOB")
+    if "updated_at" not in document_columns:
+        conn.execute("ALTER TABLE documents ADD COLUMN updated_at TEXT")
+        # The best guess at a last edit a project predating the column has:
+        # its newest coding, else the import itself.
+        conn.execute(
+            "UPDATE documents SET updated_at = COALESCE("
+            "(SELECT MAX(created_at) FROM segments WHERE document_id = documents.id), "
+            "created_at)"
+        )
+
+
+# The same shape `_now()` gives, computed inside SQLite for the triggers below.
+_SQL_NOW = "strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now')"
+
+
+def _install_touch_triggers(conn: sqlite3.Connection) -> None:
+    """(Re)create the triggers that keep `documents.updated_at` current.
+
+    A document counts as edited when its text changes or a segment of it is
+    added, changed or removed. Region changes always come with an edit to the
+    text (their marker character), so they need no trigger of their own.
+    Done in SQLite rather than in the write functions so that every path —
+    the UI, a merge, an undo replaying raw SQL — keeps the date honest.
+    """
+    for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'touch\\_%' ESCAPE '\\'"
+    ).fetchall():
+        conn.execute(f'DROP TRIGGER "{row["name"]}"')
+    touch = f"UPDATE documents SET updated_at = {_SQL_NOW} WHERE id = {{r}}.document_id;"
+    conn.execute(
+        f"""
+        CREATE TRIGGER touch_documents_content AFTER UPDATE OF content ON documents
+        WHEN old.content IS NOT new.content
+        BEGIN
+            UPDATE documents SET updated_at = {_SQL_NOW} WHERE id = new.id;
+        END
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TRIGGER touch_segments_insert AFTER INSERT ON segments
+        BEGIN {touch.format(r="new")} END
+        """
+    )
+    conn.execute(
+        f"""
+        CREATE TRIGGER touch_segments_delete AFTER DELETE ON segments
+        BEGIN {touch.format(r="old")} END
+        """
+    )
+    # Offsets alone move with every key typed in insert mode, and the edit to
+    # the text that moved them has already touched the document.
+    conn.execute(
+        f"""
+        CREATE TRIGGER touch_segments_update
+        AFTER UPDATE OF document_id, code_id, memo ON segments
+        BEGIN {touch.format(r="old")} {touch.format(r="new")} END
+        """
+    )
 
 
 def create_document(
@@ -257,10 +321,11 @@ def create_document(
     a project file stays self-contained rather than depending on the imported
     file staying where it was.
     """
+    now = _now()
     cur = conn.execute(
-        "INSERT INTO documents (name, content, created_at, kind, source_data) "
-        "VALUES (?, ?, ?, ?, ?)",
-        (name, content, _now(), kind, source_data),
+        "INSERT INTO documents (name, content, created_at, updated_at, kind, source_data) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (name, content, now, now, kind, source_data),
     )
     conn.commit()
     return get_document(conn, cur.lastrowid)
@@ -276,6 +341,17 @@ def get_document(conn: sqlite3.Connection, document_id: int) -> Document | None:
 def list_documents(conn: sqlite3.Connection) -> list[Document]:
     rows = conn.execute("SELECT * FROM documents ORDER BY id").fetchall()
     return [Document(**row) for row in rows]
+
+
+def count_segments_by_document(conn: sqlite3.Connection) -> dict[int, int]:
+    """How many segments each document has, every coder's together.
+
+    Documents with none are left out.
+    """
+    rows = conn.execute(
+        "SELECT document_id, COUNT(*) AS n FROM segments GROUP BY document_id"
+    ).fetchall()
+    return {row["document_id"]: row["n"] for row in rows}
 
 
 def get_document_by_name(conn: sqlite3.Connection, name: str) -> Document | None:
@@ -713,6 +789,11 @@ _HISTORY_UPDATE_ROW_DETAIL = {
 # Columns too big to copy into a description; their length stands in.
 _HISTORY_LENGTH_ONLY_COLUMNS = {("documents", "content"), ("documents", "source_data")}
 
+# Columns whose updates aren't edits of their own: `updated_at` follows from
+# the edit that bumped it, so undoing that edit bumps it again rather than
+# winding it back.
+_HISTORY_UNTRACKED_COLUMNS = {("documents", "updated_at")}
+
 
 def _install_history_triggers(conn: sqlite3.Connection) -> None:
     """(Re)create the triggers that log each change's inverse.
@@ -764,7 +845,7 @@ def _install_history_triggers(conn: sqlite3.Connection) -> None:
         # One trigger per column, so editing a document's text logs only the
         # old text and not, say, its PDF bytes alongside.
         for column in columns:
-            if column == "id":
+            if column == "id" or (table, column) in _HISTORY_UNTRACKED_COLUMNS:
                 continue
             if (table, column) in _HISTORY_LENGTH_ONLY_COLUMNS:
                 old_value, new_value = f"length(old.{column})", f"length(new.{column})"
