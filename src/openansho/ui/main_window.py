@@ -661,7 +661,13 @@ class MainWindow(QMainWindow):
                         self._delete_segments_at_cursor()
                         return True
             elif event.key() == Qt.Key_C:
-                if QApplication.focusWidget() is self.active_viewer and self.active_viewer.mode == VimTextViewer.NORMAL:
+                if QApplication.focusWidget() is self.active_viewer and self.active_viewer.mode in (
+                    VimTextViewer.NORMAL,
+                    VimTextViewer.VISUAL,
+                ):
+                    # In visual mode, drop the selection first (leaving the
+                    # cursor at its moving end) and then jump as normal mode does.
+                    self.active_viewer.exit_visual_mode()
                     shift = bool(event.modifiers() & Qt.ShiftModifier)
                     self._jump_to_adjacent_segment(-1 if shift else 1)
                     return True

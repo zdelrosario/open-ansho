@@ -352,6 +352,42 @@ def test_shift_c_jumps_to_previous_segment_and_wraps(qtbot, tmp_path):
     assert cursor.position() == 6
 
 
+def test_c_and_shift_c_exit_visual_mode_and_jump(qtbot, tmp_path):
+    window = MainWindow()
+    qtbot.addWidget(window)
+    window.show()
+    _open_project_with_document(window, tmp_path, "Hello frustrating world.")
+    code_a = window.add_code("Greeting")
+    code_b = window.add_code("Frustration")
+    window.apply_segment(code_a.id, 0, 5)  # "Hello"
+    window.apply_segment(code_b.id, 6, 17)  # "frustrating"
+
+    _place_cursor(window, 0)
+    window.viewer.setFocus()
+    qtbot.waitUntil(lambda: window.viewer.hasFocus())
+
+    QTest.keyClick(window.viewer, Qt.Key_V)
+    QTest.keyClick(window.viewer, Qt.Key_L)
+    assert window.viewer.mode == VimTextViewer.VISUAL
+
+    QTest.keyClick(window.viewer, Qt.Key_C)
+    assert window.viewer.mode == VimTextViewer.NORMAL
+    cursor = window.viewer.textCursor()
+    assert (cursor.selectionStart(), cursor.selectionEnd()) == (6, 17)
+    assert cursor.position() == 6
+
+    _place_cursor(window, 20)
+    QTest.keyClick(window.viewer, Qt.Key_V)
+    QTest.keyClick(window.viewer, Qt.Key_H)
+    assert window.viewer.mode == VimTextViewer.VISUAL
+
+    QTest.keyClick(window.viewer, Qt.Key_C, Qt.ShiftModifier)
+    assert window.viewer.mode == VimTextViewer.NORMAL
+    cursor = window.viewer.textCursor()
+    assert (cursor.selectionStart(), cursor.selectionEnd()) == (6, 17)
+    assert cursor.position() == 6
+
+
 def _check_user_filter(combo, data_value):
     for i in range(combo.model().rowCount()):
         item = combo.model().item(i)
