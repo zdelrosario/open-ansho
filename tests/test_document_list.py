@@ -3,6 +3,7 @@
 import sqlite3
 
 from PySide6.QtCore import Qt
+from PySide6.QtWidgets import QHeaderView
 
 from openansho import db
 from openansho.ui.document_list import (
@@ -205,3 +206,25 @@ def test_applying_a_code_updates_the_open_documents_count(qtbot, tmp_path):
 
     window.undo()
     assert window.document_list.item(1).text(COLUMN_SEGMENTS) == "1"
+
+
+def test_columns_fit_their_contents_until_the_user_resizes_one(qtbot):
+    document_list = DocumentList()
+    qtbot.addWidget(document_list)
+    header = document_list.header()
+    for column in range(document_list.columnCount()):
+        assert header.sectionResizeMode(column) == QHeaderView.Interactive
+
+    document_list.set_documents(_rows())
+    fitted = header.sectionSize(COLUMN_NAME)
+    rows = _rows() + [DocumentRow(4, "a much, much longer document name.txt", None, 0)]
+    document_list.set_documents(rows)
+    assert header.sectionSize(COLUMN_NAME) > fitted
+    assert document_list.fits_column_widths
+
+    # What dragging a separator does: the width is the user's from then on.
+    header.resizeSection(COLUMN_NAME, 60)
+    assert not document_list.fits_column_widths
+    document_list.set_documents(rows)
+    document_list.update_documents(rows)
+    assert header.sectionSize(COLUMN_NAME) == 60

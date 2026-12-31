@@ -104,13 +104,19 @@ class DocumentList(QTreeWidget):
         header = self.header()
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(False)
-        # Every column is as wide as what it holds, so a narrow pane scrolls
-        # sideways rather than eliding the names to "…".
+        # Columns start as wide as what they hold, so a narrow pane scrolls
+        # sideways rather than eliding the names to "…", and the user can
+        # drag the separators between the headers to resize them. Once they
+        # have, their widths are theirs and refreshes stop refitting them.
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(QHeaderView.ResizeToContents)
+        header.setSectionResizeMode(QHeaderView.Interactive)
+        header.setMinimumSectionSize(24)
         header.sectionClicked.connect(self._on_header_clicked)
+        header.sectionResized.connect(self._on_section_resized)
         self._sort_column: int | None = None
         self._sort_order = Qt.AscendingOrder
+        self._fit_widths = True
+        self._fitting = False
 
     # -- QListWidget-style access --------------------------------------------
 
@@ -139,6 +145,7 @@ class DocumentList(QTreeWidget):
         self.clear()
         self.addTopLevelItems([DocumentItem(row) for row in rows])
         self._apply_sort()
+        self._fit_columns()
 
     def update_documents(self, rows: list[DocumentRow]) -> None:
         """Refresh the rows already shown in place, keeping the selection.
@@ -152,6 +159,28 @@ class DocumentList(QTreeWidget):
             if row is not None:
                 item.update_row(row)
         self._apply_sort()
+        self._fit_columns()
+
+    # -- Column widths -----------------------------------------------------------
+
+    @property
+    def fits_column_widths(self) -> bool:
+        """Whether columns still follow their contents (no user resize yet)."""
+        return self._fit_widths
+
+    def _fit_columns(self) -> None:
+        if not self._fit_widths:
+            return
+        self._fitting = True
+        try:
+            for column in range(self.columnCount()):
+                self.resizeColumnToContents(column)
+        finally:
+            self._fitting = False
+
+    def _on_section_resized(self, _column: int, _old: int, _new: int) -> None:
+        if not self._fitting:
+            self._fit_widths = False
 
     # -- Sorting ---------------------------------------------------------------
 
