@@ -210,6 +210,12 @@ def connect_copy(path: str | Path) -> sqlite3.Connection:
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
     _migrate(conn)
+    # Rebuilding the triggers is ~80 DROP/CREATE statements, and Python's
+    # sqlite3 runs DDL outside any transaction unless one is open, so each
+    # would be its own commit to disk. On Windows that cost about 2 seconds
+    # per project opened; one transaction makes it a single commit.
+    if not conn.in_transaction:
+        conn.execute("BEGIN")
     _install_history_triggers(conn)
     _install_touch_triggers(conn)
     # A step left open by a crash would otherwise keep recording into itself

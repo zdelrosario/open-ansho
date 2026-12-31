@@ -324,3 +324,28 @@ def test_count_segments_by_code_omits_uncoded_codes(conn):
     code = db.create_code(conn, "Unused")
 
     assert db.count_segments_by_code(conn) == {}
+
+
+def test_reopening_a_project_rebuilds_its_triggers_in_one_transaction(tmp_path):
+    # Outside a transaction, each DROP/CREATE TRIGGER is its own commit to
+    # disk, which on Windows made opening a project take seconds.
+    path = tmp_path / "project.sqlite"
+    db.connect(path).close()
+
+    conn = sqlite3.connect(path)
+    conn.row_factory = sqlite3.Row
+    autocommitted = []
+
+    def trace(statement):
+        first_line = statement.strip().splitlines()[0]
+        if first_line.upper().startswith(("DROP TRIGGER", "CREATE TRIGGER")) and not conn.in_transaction:
+            autocommitted.append(first_line)
+
+    conn.set_trace_callback(trace)
+    db.init_db(conn)
+    conn.set_trace_callback(None)
+
+    trigger_names = conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
+    conn.close()
+    assert trigger_names
+    assert autocommitted == []

@@ -31,6 +31,13 @@ jobs:
         run: choco install make -y
 
       - name: Run tests
+        env:
+          # tmp_path otherwise lands in the user's temp folder, on the
+          # Windows runner's C: drive, which is much slower to commit
+          # SQLite writes to than D:, where runner.temp lives. The quotes
+          # matter: pytest splits PYTEST_ADDOPTS shell-style, which would
+          # otherwise strip the backslashes out of the Windows path.
+          PYTEST_ADDOPTS: --basetemp='${{ runner.temp }}/pytest'
         run: make test
 
   build:
