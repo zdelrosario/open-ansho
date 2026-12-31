@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, Qt
 from PySide6.QtWidgets import QHeaderView, QTreeWidget, QTreeWidgetItem
 
 COLUMN_NAME = 0
@@ -88,6 +88,13 @@ class DocumentList(QTreeWidget):
     it again reverses the order. The sort is kept across `set_documents`, so
     an edit that changes a row's date or count moves it to where it belongs.
 
+    The pane never scrolls sideways: Segments sits against the right edge,
+    as wide as its numbers, and Last Edited takes up whatever Name leaves.
+    The one separator the user can drag is the one between those two. Name
+    is fitted to the names until the user drags it, and gives way whenever
+    the pane gets too narrow for it, eliding the names rather than pushing
+    Segments out of sight.
+
     `count`, `item` and `setCurrentRow` answer the way `QListWidget`'s do,
     counting rows in the order they're shown, so callers that only ever saw a
     flat list don't have to know it grew columns.
@@ -104,19 +111,23 @@ class DocumentList(QTreeWidget):
         header = self.header()
         header.setSectionsClickable(True)
         header.setSortIndicatorShown(False)
-        # Columns start as wide as what they hold, so a narrow pane scrolls
-        # sideways rather than eliding the names to "…", and the user can
-        # drag the separators between the headers to resize them. Once they
-        # have, their widths are theirs and refreshes stop refitting them.
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.setTextElideMode(Qt.ElideMiddle)
         header.setStretchLastSection(False)
-        header.setSectionResizeMode(QHeaderView.Interactive)
         header.setMinimumSectionSize(24)
+        header.setSectionResizeMode(COLUMN_NAME, QHeaderView.Interactive)
+        header.setSectionResizeMode(COLUMN_UPDATED, QHeaderView.Stretch)
+        header.setSectionResizeMode(COLUMN_SEGMENTS, QHeaderView.Fixed)
         header.sectionClicked.connect(self._on_header_clicked)
         header.sectionResized.connect(self._on_section_resized)
+        # The viewport, not the widget: a vertical scrollbar appearing
+        # narrows it without the widget itself changing size.
+        self.viewport().installEventFilter(self)
         self._sort_column: int | None = None
         self._sort_order = Qt.AscendingOrder
-        self._fit_widths = True
-        self._fitting = False
+        # The width the user dragged Name to, or None while it follows the names.
+        self._name_width: int | None = None
+        self._laying_out = False
 
     # -- QListWidget-style access --------------------------------------------
 
@@ -145,7 +156,7 @@ class DocumentList(QTreeWidget):
         self.clear()
         self.addTopLevelItems([DocumentItem(row) for row in rows])
         self._apply_sort()
-        self._fit_columns()
+        self._layout_columns()
 
     def update_documents(self, rows: list[DocumentRow]) -> None:
         """Refresh the rows already shown in place, keeping the selection.
@@ -159,28 +170,52 @@ class DocumentList(QTreeWidget):
             if row is not None:
                 item.update_row(row)
         self._apply_sort()
-        self._fit_columns()
+        self._layout_columns()
 
     # -- Column widths -----------------------------------------------------------
 
     @property
     def fits_column_widths(self) -> bool:
-        """Whether columns still follow their contents (no user resize yet)."""
-        return self._fit_widths
+        """Whether Name still follows the names (the user hasn't dragged it)."""
+        return self._name_width is None
 
-    def _fit_columns(self) -> None:
-        if not self._fit_widths:
-            return
-        self._fitting = True
+    def _content_width(self, column: int) -> int:
+        return max(self.sizeHintForColumn(column), self.header().sectionSizeHint(column))
+
+    def _layout_columns(self) -> None:
+        """Size Segments to its numbers and Name to what the pane can spare."""
+        header = self.header()
+        self._laying_out = True
         try:
-            for column in range(self.columnCount()):
-                self.resizeColumnToContents(column)
+            segments_width = self._content_width(COLUMN_SEGMENTS)
+            header.resizeSection(COLUMN_SEGMENTS, segments_width)
+            room = self.viewport().width() - segments_width
+            smallest = header.minimumSectionSize()
+            if self._name_width is None:
+                # Fitted: as wide as the names, short of eliding the dates.
+                wanted = self._content_width(COLUMN_NAME)
+                limit = room - self._content_width(COLUMN_UPDATED)
+            else:
+                # Dragged: the user may squeeze the dates, but not hide them.
+                wanted = self._name_width
+                limit = room - smallest
+            header.resizeSection(COLUMN_NAME, max(smallest, min(wanted, limit)))
         finally:
-            self._fitting = False
+            self._laying_out = False
 
-    def _on_section_resized(self, _column: int, _old: int, _new: int) -> None:
-        if not self._fitting:
-            self._fit_widths = False
+    def _on_section_resized(self, column: int, _old: int, new: int) -> None:
+        if self._laying_out or column != COLUMN_NAME:
+            return
+        self._name_width = new
+        self._layout_columns()
+        # Keep what the pane allowed, so widening it later doesn't snap Name
+        # out to a width the user dragged past the edge.
+        self._name_width = self.header().sectionSize(COLUMN_NAME)
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is self.viewport() and event.type() == QEvent.Resize:
+            self._layout_columns()
+        return super().eventFilter(watched, event)
 
     # -- Sorting ---------------------------------------------------------------
 

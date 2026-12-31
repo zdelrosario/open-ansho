@@ -208,12 +208,36 @@ def test_applying_a_code_updates_the_open_documents_count(qtbot, tmp_path):
     assert window.document_list.item(1).text(COLUMN_SEGMENTS) == "1"
 
 
-def test_columns_fit_their_contents_until_the_user_resizes_one(qtbot):
+def _right_edge(document_list, column):
+    header = document_list.header()
+    return header.sectionPosition(column) + header.sectionSize(column)
+
+
+def test_segments_sits_against_the_right_edge_and_nothing_scrolls_sideways(qtbot):
     document_list = DocumentList()
     qtbot.addWidget(document_list)
+    document_list.resize(400, 300)
+    document_list.show()
+    document_list.set_documents(_rows())
     header = document_list.header()
-    for column in range(document_list.columnCount()):
-        assert header.sectionResizeMode(column) == QHeaderView.Interactive
+
+    assert document_list.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
+    assert header.sectionResizeMode(COLUMN_NAME) == QHeaderView.Interactive
+    assert header.sectionResizeMode(COLUMN_UPDATED) == QHeaderView.Stretch
+    assert header.sectionResizeMode(COLUMN_SEGMENTS) == QHeaderView.Fixed
+    for width in (400, 250, 600):
+        document_list.resize(width, 300)
+        qtbot.wait(1)
+        assert _right_edge(document_list, COLUMN_SEGMENTS) == document_list.viewport().width()
+        assert header.sectionSize(COLUMN_UPDATED) >= header.minimumSectionSize()
+
+
+def test_name_fits_the_names_until_dragged_and_gives_way_to_a_narrow_pane(qtbot):
+    document_list = DocumentList()
+    qtbot.addWidget(document_list)
+    document_list.resize(600, 300)
+    document_list.show()
+    header = document_list.header()
 
     document_list.set_documents(_rows())
     fitted = header.sectionSize(COLUMN_NAME)
@@ -222,9 +246,21 @@ def test_columns_fit_their_contents_until_the_user_resizes_one(qtbot):
     assert header.sectionSize(COLUMN_NAME) > fitted
     assert document_list.fits_column_widths
 
-    # What dragging a separator does: the width is the user's from then on.
-    header.resizeSection(COLUMN_NAME, 60)
+    # What dragging the Name | Last Edited separator does.
+    header.resizeSection(COLUMN_NAME, 90)
     assert not document_list.fits_column_widths
     document_list.set_documents(rows)
     document_list.update_documents(rows)
-    assert header.sectionSize(COLUMN_NAME) == 60
+    assert header.sectionSize(COLUMN_NAME) == 90
+
+    # Dragged past the edge, Name stops short of pushing the other columns off.
+    header.resizeSection(COLUMN_NAME, 2000)
+    assert _right_edge(document_list, COLUMN_SEGMENTS) == document_list.viewport().width()
+    assert header.sectionSize(COLUMN_UPDATED) >= header.minimumSectionSize()
+
+    # A pane too narrow for the dragged width squeezes Name, not Segments.
+    header.resizeSection(COLUMN_NAME, 200)
+    document_list.resize(220, 300)
+    qtbot.wait(1)
+    assert header.sectionSize(COLUMN_NAME) < 200
+    assert _right_edge(document_list, COLUMN_SEGMENTS) == document_list.viewport().width()
