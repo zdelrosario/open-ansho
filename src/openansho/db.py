@@ -73,7 +73,11 @@ CREATE TABLE IF NOT EXISTS history_entries (
     seq INTEGER PRIMARY KEY,
     step_id INTEGER NOT NULL,
     target TEXT,
-    statement TEXT NOT NULL
+    statement TEXT NOT NULL,
+    operation TEXT,
+    table_name TEXT,
+    row_id INTEGER,
+    detail TEXT
 );
 
 CREATE INDEX IF NOT EXISTS history_entries_step ON history_entries (step_id);
@@ -224,6 +228,13 @@ def _migrate(conn: sqlite3.Connection) -> None:
     region_columns = {row["name"] for row in conn.execute("PRAGMA table_info(regions)")}
     if region_columns and "points" not in region_columns:
         conn.execute("ALTER TABLE regions ADD COLUMN points TEXT")
+
+    history_columns = {row["name"] for row in conn.execute("PRAGMA table_info(history_entries)")}
+    for column, kind in (
+        ("operation", "TEXT"), ("table_name", "TEXT"), ("row_id", "INTEGER"), ("detail", "TEXT")
+    ):
+        if column not in history_columns:
+            conn.execute(f"ALTER TABLE history_entries ADD COLUMN {column} {kind}")
 
     document_columns = {row["name"] for row in conn.execute("PRAGMA table_info(documents)")}
     if "kind" not in document_columns:
@@ -666,6 +677,43 @@ class HistoryStep:
     created_at: str
 
 
+# What each history entry records about its row, beside the statement that
+# reverses the change, for `history_summary` to describe the edit with. Built
+# as SQLite JSON from the trigger's `old`/`new` row (`{r}`). Names are looked
+# up at the time of the change, so a summary can still name a code or
+# document that has since been deleted. A segment's `text` is sliced with
+# SQLite's character counts where the offsets are Qt's UTF-16 positions, so
+# it can drift by a character per emoji earlier in the document — fine for a
+# summary, which is all it is for.
+_HISTORY_ROW_DETAIL = {
+    "documents": "json_object('name', {r}.name, 'kind', {r}.kind)",
+    "codes": "json_object('name', {r}.name, 'parent_id', {r}.parent_id)",
+    "segments": (
+        "json_object('document_id', {r}.document_id, 'code_id', {r}.code_id, "
+        "'created_by', {r}.created_by, "
+        "'code_name', (SELECT name FROM codes WHERE id = {r}.code_id), "
+        "'document_name', (SELECT name FROM documents WHERE id = {r}.document_id), "
+        "'text', substr((SELECT content FROM documents WHERE id = {r}.document_id), "
+        "{r}.start_offset + 1, MIN({r}.end_offset - {r}.start_offset, 200)))"
+    ),
+    "regions": (
+        "json_object('document_id', {r}.document_id, 'page', {r}.page, "
+        "'document_name', (SELECT name FROM documents WHERE id = {r}.document_id))"
+    ),
+}
+
+# The lighter row recorded with an update: insert mode moves every segment
+# after the cursor on each key, and slicing the document's text for each of
+# those would cost far more than the summary is worth.
+_HISTORY_UPDATE_ROW_DETAIL = {
+    **_HISTORY_ROW_DETAIL,
+    "segments": "json_object('document_id', {r}.document_id, 'code_id', {r}.code_id)",
+}
+
+# Columns too big to copy into a description; their length stands in.
+_HISTORY_LENGTH_ONLY_COLUMNS = {("documents", "content"), ("documents", "source_data")}
+
+
 def _install_history_triggers(conn: sqlite3.Connection) -> None:
     """(Re)create the triggers that log each change's inverse.
 
@@ -680,6 +728,7 @@ def _install_history_triggers(conn: sqlite3.Connection) -> None:
 
     step = "(SELECT recording_step FROM history_state)"
     recording = f"{step} IS NOT NULL"
+    log = "INSERT INTO history_entries (step_id, target, statement, operation, table_name, row_id, detail)"
     for table in HISTORY_TABLES:
         columns = [row["name"] for row in conn.execute(f"PRAGMA table_info({table})")]
         conn.execute(
@@ -687,8 +736,12 @@ def _install_history_triggers(conn: sqlite3.Connection) -> None:
             CREATE TRIGGER history_{table}_insert AFTER INSERT ON {table}
             WHEN {recording}
             BEGIN
-                INSERT INTO history_entries (step_id, target, statement)
-                VALUES ({step}, NULL, 'DELETE FROM {table} WHERE id = ' || new.id);
+                {log}
+                VALUES (
+                    {step}, NULL, 'DELETE FROM {table} WHERE id = ' || new.id,
+                    'insert', '{table}', new.id,
+                    json_object('row', json({_HISTORY_ROW_DETAIL[table].format(r="new")}))
+                );
             END
             """
         )
@@ -698,10 +751,12 @@ def _install_history_triggers(conn: sqlite3.Connection) -> None:
             CREATE TRIGGER history_{table}_delete AFTER DELETE ON {table}
             WHEN {recording}
             BEGIN
-                INSERT INTO history_entries (step_id, target, statement)
+                {log}
                 VALUES (
                     {step}, NULL,
-                    'INSERT INTO {table} ({", ".join(columns)}) VALUES (' || {values} || ')'
+                    'INSERT INTO {table} ({", ".join(columns)}) VALUES (' || {values} || ')',
+                    'delete', '{table}', old.id,
+                    json_object('row', json({_HISTORY_ROW_DETAIL[table].format(r="old")}))
                 );
             END
             """
@@ -711,17 +766,26 @@ def _install_history_triggers(conn: sqlite3.Connection) -> None:
         for column in columns:
             if column == "id":
                 continue
+            if (table, column) in _HISTORY_LENGTH_ONLY_COLUMNS:
+                old_value, new_value = f"length(old.{column})", f"length(new.{column})"
+            else:
+                old_value, new_value = f"old.{column}", f"new.{column}"
             conn.execute(
                 f"""
                 CREATE TRIGGER history_{table}_update_{column}
                 AFTER UPDATE OF {column} ON {table}
                 WHEN {recording} AND old.{column} IS NOT new.{column}
                 BEGIN
-                    INSERT INTO history_entries (step_id, target, statement)
+                    {log}
                     VALUES (
                         {step}, '{table}.{column}:' || old.id,
                         'UPDATE {table} SET {column} = ' || quote(old.{column})
-                            || ' WHERE id = ' || old.id
+                            || ' WHERE id = ' || old.id,
+                        'update', '{table}', old.id,
+                        json_object(
+                            'row', json({_HISTORY_UPDATE_ROW_DETAIL[table].format(r="old")}),
+                            'column', '{column}', 'old', {old_value}, 'new', {new_value}
+                        )
                     );
                 END
                 """
@@ -788,7 +852,28 @@ def _compact_history_step(conn: sqlite3.Connection, step_id: int) -> None:
     Replayed newest first, the oldest entry for a column runs last and has
     the final word, so the later ones are dead weight — and a burst of typing
     in insert mode would otherwise store the whole document once per key.
+    The kept entry's description takes the last entry's new value, so it
+    still describes the change from first to last.
     """
+    conn.execute(
+        """
+        UPDATE history_entries AS kept
+        SET detail = json_set(
+            kept.detail, '$.new',
+            (
+                SELECT json_extract(latest.detail, '$.new') FROM history_entries AS latest
+                WHERE latest.step_id = kept.step_id AND latest.target = kept.target
+                ORDER BY latest.seq DESC LIMIT 1
+            )
+        )
+        WHERE kept.step_id = ? AND kept.target IS NOT NULL AND kept.detail IS NOT NULL
+            AND kept.seq = (
+                SELECT MIN(seq) FROM history_entries AS first
+                WHERE first.step_id = kept.step_id AND first.target = kept.target
+            )
+        """,
+        (step_id,),
+    )
     conn.execute(
         """
         DELETE FROM history_entries
@@ -842,6 +927,57 @@ def count_history_steps(conn: sqlite3.Connection, stack: str) -> int:
     ).fetchone()[0]
 
 
+@dataclass(frozen=True)
+class HistoryEntry:
+    """One row change a step made, as its trigger described it.
+
+    `operation` is what happened to the row while the step was *recorded*:
+    for a step on the redo stack that is the undo of the original edit, so
+    reading it as the edit itself means inverting it (see `history_summary`).
+    `detail` is None for entries recorded before descriptions existed.
+    """
+
+    seq: int
+    operation: str | None
+    table_name: str | None
+    row_id: int | None
+    detail: dict | None
+
+
+def list_history_steps(conn: sqlite3.Connection) -> list[HistoryStep]:
+    """Every step on both stacks, newest edit first.
+
+    The redo stack holds the edits most recently undone, the lowest id being
+    the one undone first — the newest edit — so it leads, followed by the
+    undo stack from its top down.
+    """
+    redo_rows = conn.execute(
+        "SELECT * FROM history_steps WHERE stack = ? ORDER BY id", (HISTORY_REDO,)
+    ).fetchall()
+    undo_rows = conn.execute(
+        "SELECT * FROM history_steps WHERE stack = ? ORDER BY id DESC", (HISTORY_UNDO,)
+    ).fetchall()
+    return [HistoryStep(**row) for row in [*redo_rows, *undo_rows]]
+
+
+def list_history_entries(conn: sqlite3.Connection, step_id: int) -> list[HistoryEntry]:
+    rows = conn.execute(
+        "SELECT seq, operation, table_name, row_id, detail FROM history_entries "
+        "WHERE step_id = ? ORDER BY seq",
+        (step_id,),
+    ).fetchall()
+    return [
+        HistoryEntry(
+            seq=row["seq"],
+            operation=row["operation"],
+            table_name=row["table_name"],
+            row_id=row["row_id"],
+            detail=json.loads(row["detail"]) if row["detail"] else None,
+        )
+        for row in rows
+    ]
+
+
 def undo(conn: sqlite3.Connection) -> HistoryStep | None:
     """Reverse the newest undo step, moving it to the redo stack.
 
@@ -876,7 +1012,9 @@ def _replay_top(conn: sqlite3.Connection, source: str, destination: str) -> Hist
         cur = conn.execute(
             "INSERT INTO history_steps (stack, label, document_id, created_at) "
             "VALUES (?, ?, ?, ?)",
-            (destination, step.label, step.document_id, _now()),
+            # The original time, not now: the step is the same edit, moving
+            # between stacks.
+            (destination, step.label, step.document_id, step.created_at),
         )
         replayed_id = cur.lastrowid
         conn.execute("UPDATE history_state SET recording_step = ?", (replayed_id,))

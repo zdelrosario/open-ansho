@@ -5,6 +5,7 @@ import html
 import random
 import sqlite3
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSettings, Qt
@@ -40,6 +41,7 @@ from PySide6.QtWidgets import (
 from openansho import (
     __version__,
     db,
+    history_summary,
     pdf_extract,
     project_merge,
     reporting,
@@ -62,6 +64,7 @@ from openansho.ui.font_scale import (
     clamp_font_scale,
     font_scale_style,
 )
+from openansho.ui.history_dialog import EditHistoryDialog, EditHistoryRow
 from openansho.ui.merge_codes_dialog import MergeCodesDialog
 from openansho.ui.merge_project_dialog import MergeProjectDialog
 from openansho.ui.os_theme import detect_dark_mode
@@ -327,6 +330,15 @@ def _undoable_action(label: str, *, in_document: bool = False):
         return wrapper
 
     return decorate
+
+
+def _format_history_time(created_at: str) -> str:
+    """A step's stored UTC timestamp, in local time to the minute."""
+    try:
+        moment = datetime.fromisoformat(created_at)
+    except ValueError:
+        return created_at
+    return moment.astimezone().strftime("%Y-%m-%d %H:%M")
 
 
 class MainWindow(QMainWindow):
@@ -779,6 +791,12 @@ class MainWindow(QMainWindow):
         self.redo_action.setShortcut(QKeySequence("Ctrl+Shift+Z"))
         self.redo_action.triggered.connect(self.redo)
         edit_menu.addAction(self.redo_action)
+
+        edit_menu.addSeparator()
+
+        self.show_edit_history_action = QAction("Show Edit &History…", self)
+        self.show_edit_history_action.triggered.connect(self._on_show_edit_history)
+        edit_menu.addAction(self.show_edit_history_action)
 
         view_menu = self.menuBar().addMenu("&View")
 
@@ -1475,6 +1493,11 @@ class MainWindow(QMainWindow):
         dialog = CodeUserFrequencyDialog(rows, self)
         dialog.exec()
 
+    def _on_show_edit_history(self) -> None:
+        if self.conn is None:
+            return
+        EditHistoryDialog(self.edit_history(), self).exec()
+
     def _on_show_shortcuts(self) -> None:
         dialog = ShortcutsDialog(self)
         dialog.exec()
@@ -1687,6 +1710,39 @@ class MainWindow(QMainWindow):
         viewer._overscroll.allow(vertical)
         viewer.verticalScrollBar().setValue(vertical)
         viewer.horizontalScrollBar().setValue(horizontal)
+
+    def edit_history(self) -> list[EditHistoryRow]:
+        """Every recorded edit, newest first, each summed up in a sentence.
+
+        Edits that have been undone (and could be redone) come first, since
+        they were the most recent, flagged as undone.
+        """
+        if self.conn is None:
+            return []
+        self._close_typing_step()
+        steps = db.list_history_steps(self.conn)
+        entries_by_step = {step.id: db.list_history_entries(self.conn, step.id) for step in steps}
+        # Today's names, falling back on what the history recorded for
+        # anything deleted since.
+        code_names, document_names = history_summary.recorded_names(
+            [entries_by_step[step.id] for step in sorted(steps, key=lambda s: s.created_at)]
+        )
+        code_names.update({code.id: code.name for code in db.list_codes(self.conn)})
+        document_names.update({doc.id: doc.name for doc in db.list_documents(self.conn)})
+        rows = []
+        for step in steps:
+            entries = entries_by_step[step.id]
+            rows.append(
+                EditHistoryRow(
+                    when=_format_history_time(step.created_at),
+                    label=step.label,
+                    summary=history_summary.describe_step(
+                        step, entries, code_names, document_names
+                    ),
+                    undone=step.stack == db.HISTORY_REDO,
+                )
+            )
+        return rows
 
     def _update_undo_actions(self) -> None:
         undo_step = db.peek_undo(self.conn) if self.conn is not None else None
@@ -3021,6 +3077,7 @@ class MainWindow(QMainWindow):
         self.export_codebook_action.setEnabled(has_project)
         self.export_code_frequency_menu.setEnabled(has_project)
         self.close_project_action.setEnabled(has_project)
+        self.show_edit_history_action.setEnabled(has_project)
         self._update_undo_actions()
         self.code_frequency_action.setEnabled(has_project)
         self.code_user_frequency_action.setEnabled(has_project)
