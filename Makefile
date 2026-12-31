@@ -39,6 +39,8 @@ PYTHON := $(VENV_BIN)/python
 PIP := $(VENV_BIN)/pip
 PYINSTALLER := $(VENV_BIN)/pyinstaller
 PYTEST := $(VENV_BIN)/pytest
+# Extra pytest flags, e.g. `make test PYTEST_ARGS="-k undo"`.
+PYTEST_ARGS ?=
 
 PYPI_DIR := $(DIST_DIR)/pypi
 
@@ -76,7 +78,7 @@ install-publish: venv
 # Note: the full suite is known to hang in Claude Code's sandboxed/offscreen
 # environment (see CLAUDE.md) — this target is meant for a real terminal or CI.
 test: install
-	$(PYTEST)
+	$(PYTEST) $(PYTEST_ARGS)
 
 clean:
 	rm -rf $(BUILD_DIR) $(DIST_DIR) *.spec

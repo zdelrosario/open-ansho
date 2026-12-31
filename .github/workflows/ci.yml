@@ -31,7 +31,9 @@ jobs:
         run: choco install make -y
 
       - name: Run tests
-        run: make test
+        # The slowest tests' timings, to compare across runners: Windows has
+        # run several times longer than macOS and Linux since undo history.
+        run: make test PYTEST_ARGS="--durations=40"
 
   build:
     needs: test
