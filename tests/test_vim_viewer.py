@@ -995,3 +995,65 @@ def test_block_cursor_stays_inside_a_leftward_visual_selection(qtbot):
     cursor = viewer.textCursor()
     assert (cursor.selectionStart(), cursor.selectionEnd()) == (2, 5)
     assert _highlighted_span(viewer) == (2, 5)
+
+
+def _make_wrapped_viewer(qtbot):
+    """A short pane over paragraphs that each wrap to several display lines."""
+    words = " ".join(["word"] * 80)
+    viewer = VimTextViewer()
+    qtbot.addWidget(viewer)
+    viewer.resize(300, 200)
+    viewer.setPlainText("\n".join(f"P{i} {words}" for i in range(60)))
+    viewer.show()
+    qtbot.waitExposed(viewer)
+    viewer.setFocus()
+    return viewer
+
+
+def _put_cursor_in_paragraph(viewer, paragraph, offset=20):
+    cursor = viewer.textCursor()
+    cursor.setPosition(viewer.document().findBlockByNumber(paragraph).position() + offset)
+    viewer.setTextCursor(cursor)
+    viewer.centerCursor()
+
+
+def _cursor_line_start(viewer):
+    cursor = viewer.textCursor()
+    block = cursor.block()
+    line = block.layout().lineForTextPosition(cursor.position() - block.position())
+    return block.position() + line.textStart()
+
+
+def test_zt_puts_cursor_line_at_top_when_paragraphs_wrap(qtbot):
+    # The scrollbar counts wrapped display lines, not paragraphs, so a zt that
+    # scrolled to the paragraph number left the cursor far below the top.
+    viewer = _make_wrapped_viewer(qtbot)
+    for paragraph in (10, 30, 59):
+        _put_cursor_in_paragraph(viewer, paragraph)
+        position_before = viewer.textCursor().position()
+
+        QTest.keyClick(viewer, Qt.Key_Z)
+        QTest.keyClick(viewer, Qt.Key_T)
+
+        assert viewer._visible_lines()[0][0] == _cursor_line_start(viewer)
+        assert viewer.textCursor().position() == position_before
+
+
+def test_zt_puts_a_later_wrapped_line_of_a_paragraph_at_top(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 20, offset=200)  # a few lines into the paragraph
+
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_T)
+
+    assert viewer._visible_lines()[0][0] == _cursor_line_start(viewer)
+
+
+def test_zb_puts_cursor_line_at_bottom_when_paragraphs_wrap(qtbot):
+    viewer = _make_wrapped_viewer(qtbot)
+    _put_cursor_in_paragraph(viewer, 30)
+
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_B)
+
+    assert viewer._visible_lines()[-1][0] == _cursor_line_start(viewer)
