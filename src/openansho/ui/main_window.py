@@ -55,6 +55,7 @@ from openansho.ui.checkable_combo_box import CheckableComboBox
 from openansho.ui.code_description_dialog import CodeDescriptionDialog
 from openansho.ui.code_filter_input import CodeFilterLineEdit
 from openansho.ui.code_tree import CodeTreeWidget
+from openansho.ui.document_list import DocumentList, DocumentRow
 from openansho.ui.font_scale import (
     DEFAULT_FONT_SCALE_PERCENT,
     FONT_SCALE_STEP_PERCENT,
@@ -207,12 +208,12 @@ CODE_SORT_OPTIONS = [
 ]
 
 PANE_FOCUS_STYLE = f"""
-QListWidget#documentPane, QPlainTextEdit#viewerPane,
+QTreeWidget#documentPane, QPlainTextEdit#viewerPane,
 QAbstractScrollArea#pdfViewerPane,
 QTreeWidget#codeTreePane, QListWidget#segmentListPane {{
     border: 2px solid transparent;
 }}
-QListWidget#documentPane[focused="true"],
+QTreeWidget#documentPane[focused="true"],
 QPlainTextEdit#viewerPane[focused="true"],
 QAbstractScrollArea#pdfViewerPane[focused="true"],
 QTreeWidget#codeTreePane[focused="true"],
@@ -374,7 +375,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_TITLE)
         self.resize(1150, 650)
 
-        self.document_list = QListWidget()
+        self.document_list = DocumentList()
         self.document_list.setObjectName("documentPane")
         self.document_list.currentItemChanged.connect(self._on_document_selected)
         self.document_list.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -539,6 +540,8 @@ class MainWindow(QMainWindow):
         splitter.addWidget(viewer_container)
         splitter.addWidget(code_panel)
         splitter.setStretchFactor(1, 1)
+        # Room for the document pane's three columns; the text gets the rest.
+        splitter.setSizes([385, 505, 260])
         self.setCentralWidget(splitter)
 
         self._build_menu()
@@ -995,7 +998,7 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Merge Project", "\n".join(lines))
 
     def _on_document_selected(
-        self, current: QListWidgetItem | None, _previous: QListWidgetItem | None
+        self, current: QTreeWidgetItem | None, _previous: QTreeWidgetItem | None
     ) -> None:
         self.active_viewer.exit_visual_mode()
         self.active_viewer.exit_insert_mode()
@@ -1008,7 +1011,7 @@ class MainWindow(QMainWindow):
             self._refresh_codes()
             self._on_viewer_cursor_moved()
             return
-        doc_id = current.data(Qt.UserRole)
+        doc_id = current.data(0, Qt.UserRole)
         doc = db.get_document(self.conn, doc_id)
         self._current_document_id = doc_id
         # The pane comes up first: it decides which viewer `active_viewer` is,
@@ -1225,7 +1228,7 @@ class MainWindow(QMainWindow):
         delete_action = menu.addAction("Delete…")
         chosen = self._exec_context_menu(menu, self.document_list.viewport().mapToGlobal(pos))
         if chosen is delete_action:
-            self._on_delete_document(item.data(Qt.UserRole), item.text())
+            self._on_delete_document(item.data(0, Qt.UserRole), item.text(0))
 
     def _on_delete_document(self, document_id: int, name: str) -> None:
         if self._confirm_delete_document(name):
@@ -1613,6 +1616,7 @@ class MainWindow(QMainWindow):
             if self._history_depth == 0 and self.conn is not None:
                 db.end_history_step(self.conn, self._history_limit)
                 self._update_undo_actions()
+                self._refresh_document_stats()
 
     def _close_typing_step(self) -> None:
         if not self._typing_step_open:
@@ -1621,6 +1625,7 @@ class MainWindow(QMainWindow):
         if self.conn is not None:
             db.end_history_step(self.conn, self._history_limit)
         self._update_undo_actions()
+        self._refresh_document_stats()
 
     def undo(self) -> db.HistoryStep | None:
         """Reverse the most recent change; returns the step undone, if any."""
@@ -2544,14 +2549,27 @@ class MainWindow(QMainWindow):
             action.triggered.connect(lambda _checked=False, p=path: self._on_open_recent_project(p))
             self.recent_projects_menu.addAction(action)
 
+    def _document_rows(self) -> list[DocumentRow]:
+        counts = db.count_segments_by_document(self.conn)
+        return [
+            DocumentRow(doc.id, doc.name, doc.updated_at, counts.get(doc.id, 0))
+            for doc in db.list_documents(self.conn)
+        ]
+
     def _refresh_documents(self) -> None:
-        self.document_list.clear()
         if self.conn is None:
+            self.document_list.clear()
             return
-        for doc in db.list_documents(self.conn):
-            item = QListWidgetItem(doc.name)
-            item.setData(Qt.UserRole, doc.id)
-            self.document_list.addItem(item)
+        self.document_list.set_documents(self._document_rows())
+
+    def _refresh_document_stats(self) -> None:
+        """Bring each row's last edit and segment count up to date in place.
+
+        Unlike `_refresh_documents` this keeps the selection, so the open
+        document stays loaded; it runs after every change to the project.
+        """
+        if self.conn is not None:
+            self.document_list.update_documents(self._document_rows())
 
     def _code_sort_key(self, current_doc_counts: dict[int, int], total_counts: dict[int, int]):
         if self._code_sort_mode == CODE_SORT_CURRENT_DOCUMENT:
@@ -3070,7 +3088,7 @@ class MainWindow(QMainWindow):
     def _select_document(self, document_id: int) -> None:
         for row in range(self.document_list.count()):
             item = self.document_list.item(row)
-            if item.data(Qt.UserRole) == document_id:
+            if item.data(0, Qt.UserRole) == document_id:
                 self.document_list.setCurrentItem(item)
                 return
 
