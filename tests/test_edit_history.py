@@ -4,10 +4,12 @@ import subprocess
 import sys
 
 import pytest
-from PySide6.QtCore import QSettings
+from PySide6.QtCore import QSettings, Qt
+from PySide6.QtGui import QKeySequence
+from PySide6.QtTest import QTest
 
 from openansho import db, history_summary
-from openansho.ui.history_dialog import EditHistoryDialog, EditHistoryRow
+from openansho.ui.history_dialog import UNDONE_TEXT_COLOR, EditHistoryDialog, EditHistoryRow
 from openansho.ui.main_window import (
     HISTORY_LIMIT_KEY,
     SETTINGS_APPLICATION,
@@ -277,3 +279,111 @@ def test_show_edit_history_menu_item_needs_a_project(qtbot, tmp_path):
     window.create_project(tmp_path / "project.sqlite")
     assert window.show_edit_history_action.isEnabled()
     assert window.show_edit_history_action in window.undo_action.associatedObjects()[0].actions()
+
+
+def _greyed(dialog) -> list[bool]:
+    return [
+        dialog.tree.topLevelItem(i).font(0).italic()
+        and dialog.tree.topLevelItem(i).foreground(0).color() == UNDONE_TEXT_COLOR
+        for i in range(dialog.tree.topLevelItemCount())
+    ]
+
+
+def _open_history_dialog(window, monkeypatch) -> EditHistoryDialog:
+    """Run Edit > Show Edit History, keeping hold of the dialog instead of
+    letting its modal loop block the test."""
+    opened = []
+    monkeypatch.setattr(EditHistoryDialog, "exec", lambda self: opened.append(self))
+    window._on_show_edit_history()
+    return opened[0]
+
+
+def test_dialog_buttons_undo_and_redo_and_regrey_the_list(qtbot, tmp_path, monkeypatch):
+    window = _window(qtbot, tmp_path)
+    window.add_code("A")
+    window.add_code("B")
+    dialog = _open_history_dialog(window, monkeypatch)
+    # Newest first: Add B, Add A, Import Document.
+    assert _greyed(dialog) == [False, False, False]
+    assert dialog.undo_button.text() == "Undo Add Code"
+    assert not dialog.redo_button.isEnabled()
+
+    dialog.undo_button.click()
+    assert [c.name for c in db.list_codes(window.conn)] == ["A"]
+    assert _greyed(dialog) == [True, False, False]
+
+    dialog.undo_button.click()
+    assert _greyed(dialog) == [True, True, False]
+    assert dialog.redo_button.isEnabled()
+
+    dialog.redo_button.click()
+    assert [c.name for c in db.list_codes(window.conn)] == ["A"]
+    assert _greyed(dialog) == [True, False, False]
+    # The main window followed along.
+    assert window.undo_action.text() == "&Undo Add Code"
+    assert window.code_tree.topLevelItemCount() == 1
+
+
+def test_dialog_buttons_track_what_is_left(qtbot):
+    dialog = EditHistoryDialog(
+        [
+            EditHistoryRow("10:02", "Delete Code", "…", True),
+            EditHistoryRow("10:01", "Rename Code", "…", True),
+            EditHistoryRow("10:00", "Add Code", "…", False),
+        ]
+    )
+    qtbot.addWidget(dialog)
+    # The next redo is the oldest undone edit; the next undo the newest kept.
+    assert dialog.redo_button.text() == "Redo Rename Code"
+    assert dialog.undo_button.text() == "Undo Add Code"
+
+    dialog.set_rows([EditHistoryRow("10:00", "Add Code", "…", True)])
+    assert not dialog.undo_button.isEnabled()
+    assert dialog.undo_button.text() == "Undo"
+
+    dialog.set_rows([])
+    assert not dialog.redo_button.isEnabled()
+    assert dialog.intro_label.text() == "No edits recorded yet."
+
+
+def test_dialog_buttons_keep_their_shortcuts_through_relabeling(qtbot):
+    dialog = EditHistoryDialog([EditHistoryRow("10:00", "Add Code", "…", False)])
+    qtbot.addWidget(dialog)
+    dialog.set_rows([EditHistoryRow("10:00", "Rename Code", "…", True)])
+
+    assert dialog.undo_button.shortcut() == QKeySequence("Ctrl+Z")
+    assert dialog.redo_button.shortcut() == QKeySequence("Ctrl+Shift+Z")
+
+
+def test_ctrl_z_and_ctrl_shift_z_in_the_dialog(qtbot, tmp_path, monkeypatch):
+    """The main window's Edit menu carries the same keys; with the dialog in
+    front, the dialog's buttons must be the ones that answer (once each).
+    Keys go through the window handle, as in test_font_scale: QTest's
+    widget-level delivery skips the shortcut map."""
+    window = _window(qtbot, tmp_path)
+    window.show()
+    window.add_code("A")
+    window.add_code("B")
+    dialog = _open_history_dialog(window, monkeypatch)
+    dialog.show()
+    qtbot.waitExposed(dialog)
+    dialog.activateWindow()
+    qtbot.waitUntil(dialog.isActiveWindow)
+    handle = dialog.windowHandle()
+
+    def names():
+        return [c.name for c in db.list_codes(window.conn)]
+
+    # A button's shortcut animates a click, which lands a moment later.
+    QTest.keyClick(handle, Qt.Key_Z, Qt.ControlModifier)
+    qtbot.waitUntil(lambda: names() == ["A"])
+    assert _greyed(dialog) == [True, False, False]
+
+    QTest.keyClick(handle, Qt.Key_Z, Qt.ControlModifier | Qt.ShiftModifier)
+    qtbot.waitUntil(lambda: names() == ["A", "B"])
+    assert _greyed(dialog) == [False, False, False]
+    # And only once each: nothing further was undone or redone behind it.
+    qtbot.wait(300)
+    assert names() == ["A", "B"]
+    assert window.undo_action.text() == "&Undo Add Code"
+    assert not window.redo_action.isEnabled()

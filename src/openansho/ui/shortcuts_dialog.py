@@ -104,6 +104,13 @@ SHORTCUT_SECTIONS = [
         ],
     ),
     (
+        "Edit History dialog",
+        [
+            ("Ctrl+Z", "Undo the newest edit not yet undone (same as the Undo button)"),
+            ("Ctrl+Shift+Z", "Redo the most recently undone edit (same as the Redo button)"),
+        ],
+    ),
+    (
         "Edit Description dialog",
         [
             ("Ctrl+Enter", "Save the description (same as OK)"),

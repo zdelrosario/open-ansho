@@ -1496,7 +1496,16 @@ class MainWindow(QMainWindow):
     def _on_show_edit_history(self) -> None:
         if self.conn is None:
             return
-        EditHistoryDialog(self.edit_history(), self).exec()
+        dialog = EditHistoryDialog(self.edit_history(), self)
+        dialog.undoRequested.connect(lambda: self._step_from_history_dialog(dialog, self.undo))
+        dialog.redoRequested.connect(lambda: self._step_from_history_dialog(dialog, self.redo))
+        dialog.exec()
+
+    def _step_from_history_dialog(self, dialog: EditHistoryDialog, step) -> None:
+        """Undo or redo for the Edit History dialog, then redraw its list so
+        the edit just undone greys out (or just redone turns back)."""
+        step()
+        dialog.set_rows(self.edit_history())
 
     def _on_show_shortcuts(self) -> None:
         dialog = ShortcutsDialog(self)
