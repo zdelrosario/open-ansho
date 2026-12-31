@@ -7,6 +7,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QPlainTextEdit, QTextEdit
 
 from openansho.ui.highlight_paint import paint_diagonal_stripes
+from openansho.ui.overscroll import Overscroll
 from openansho.ui.vim_keys import VimTextNavigation
 
 STRIPE_WIDTH_IN_CHARS = 2
@@ -73,6 +74,7 @@ class VimTextViewer(VimTextNavigation, QPlainTextEdit):
         self.setCursorWidth(0)  # we render our own block cursor instead
 
         self._init_vim_state()
+        self._overscroll = Overscroll(self.verticalScrollBar())
         self._code_highlights: list[CodeHighlight] = []
         self._suspend_edit_tracking = False
 
@@ -221,10 +223,12 @@ class VimTextViewer(VimTextNavigation, QPlainTextEdit):
         # Scrolling lays out blocks that come into view, which can change the
         # line count above the cursor (blocks never shown count as one line),
         # so settle on a value that still holds once the layout catches up.
+        # One of the last few lines needs room past the end of the document.
         for _ in range(3):
             target = self._cursor_display_line()
             if scrollbar.value() == target:
                 break
+            self._overscroll.allow(target)
             scrollbar.setValue(target)
 
     def _scroll_current_line_to_bottom(self) -> None:

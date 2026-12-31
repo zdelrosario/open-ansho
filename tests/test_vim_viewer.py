@@ -1137,3 +1137,52 @@ def test_ctrl_e_in_visual_mode_extends_the_selection_with_the_pushed_cursor(qtbo
 
     assert viewer.textCursor().anchor() == anchor
     assert viewer.textCursor().position() > anchor
+
+
+def _make_short_lines_viewer(qtbot):
+    viewer = VimTextViewer()
+    qtbot.addWidget(viewer)
+    viewer.resize(300, 200)
+    viewer.setPlainText("\n".join(f"line {i}" for i in range(60)))
+    viewer.show()
+    qtbot.waitExposed(viewer)
+    viewer.setFocus()
+    return viewer
+
+
+def test_zt_reaches_the_top_for_the_last_lines_of_the_document(qtbot):
+    # The last few lines sit below where the scroll range normally ends, so
+    # zt has to scroll past it (as vim does) to put one of them at the top.
+    viewer = _make_short_lines_viewer(qtbot)
+    for line in (55, 59):
+        cursor = viewer.textCursor()
+        cursor.setPosition(viewer.document().findBlockByNumber(line).position())
+        viewer.setTextCursor(cursor)
+
+        QTest.keyClick(viewer, Qt.Key_Z)
+        QTest.keyClick(viewer, Qt.Key_T)
+
+        assert viewer.firstVisibleBlock().blockNumber() == line
+        assert viewer._visible_lines()[0][0] == _cursor_line_start(viewer)
+
+
+def test_the_room_past_the_end_goes_away_once_scrolled_back(qtbot):
+    viewer = _make_short_lines_viewer(qtbot)
+    scrollbar = viewer.verticalScrollBar()
+    natural_maximum = scrollbar.maximum()
+    cursor = viewer.textCursor()
+    cursor.setPosition(viewer.document().findBlockByNumber(57).position())
+    viewer.setTextCursor(cursor)
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_T)
+    assert scrollbar.maximum() > natural_maximum
+
+    # A resize recomputes the range; the overscrolled view stays put.
+    viewer.resize(300, 210)
+    assert viewer.firstVisibleBlock().blockNumber() == 57
+
+    scrollbar.setValue(0)
+    assert scrollbar.maximum() <= natural_maximum + 1
+    scrollbar.setValue(scrollbar.maximum() + 100)
+    assert scrollbar.value() == scrollbar.maximum()
+    assert viewer.firstVisibleBlock().blockNumber() < 57

@@ -552,3 +552,20 @@ def test_ctrl_e_keeps_the_pdf_cursor_on_screen_once_it_reaches_the_top(
     moved_to = viewer.textCursor().position()
     QTest.keyClick(viewer, Qt.Key_Y, Qt.ControlModifier)
     assert viewer.textCursor().position() == moved_to  # room below: it stays put
+
+
+def test_zt_reaches_the_top_for_the_last_line_of_a_pdf(qtbot, tmp_path, write_pdf):
+    # A full last page, so its last line sits close to the end of the content.
+    pages = [[f"Page {p} line {i}." for i in range(30)] for p in range(2)]
+    window = open_pdf(qtbot, tmp_path, write_pdf, pages=pages, viewport=(500, 300))
+    viewer = window.pdf_viewer
+    viewer.setFocus()
+    qtbot.waitUntil(lambda: viewer.hasFocus())
+    cursor = viewer.textCursor()
+    cursor.setPosition(viewer.toPlainText().index("Page 1 line 29."))
+    viewer.setTextCursor(cursor)
+
+    QTest.keyClick(viewer, Qt.Key_Z)
+    QTest.keyClick(viewer, Qt.Key_T)
+
+    assert abs(viewer._cursor_rect().top()) <= 1
