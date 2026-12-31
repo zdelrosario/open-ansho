@@ -88,12 +88,14 @@ class DocumentList(QTreeWidget):
     it again reverses the order. The sort is kept across `set_documents`, so
     an edit that changes a row's date or count moves it to where it belongs.
 
-    The pane never scrolls sideways: Segments sits against the right edge,
-    as wide as its numbers, and Last Edited takes up whatever Name leaves.
-    The one separator the user can drag is the one between those two. Name
-    is fitted to the names until the user drags it, and gives way whenever
-    the pane gets too narrow for it, eliding the names rather than pushing
-    Segments out of sight.
+    The pane never scrolls sideways: Segments sits against the right edge
+    and Last Edited takes up whatever the other two leave. Both separators
+    between the headers can be dragged: the first sets Name's width (Last
+    Edited gives or takes the difference), the second Segments' (it grows
+    leftward, staying against the edge). Each column starts fitted to its
+    contents and keeps the width the user drags it to; when the pane gets
+    too narrow, Name gives way first, then Segments, eliding text rather
+    than pushing anything out of sight.
 
     `count`, `item` and `setCurrentRow` answer the way `QListWidget`'s do,
     counting rows in the order they're shown, so callers that only ever saw a
@@ -115,8 +117,12 @@ class DocumentList(QTreeWidget):
         self.setTextElideMode(Qt.ElideMiddle)
         header.setStretchLastSection(False)
         header.setMinimumSectionSize(24)
+        # A separator belongs to the column on its left, so Last Edited being
+        # Interactive is what lets the user drag Segments' left edge; Segments
+        # is Fixed only so its right edge, the pane's edge, can't be dragged.
+        # `_layout_columns` puts every width back in line after each drag.
         header.setSectionResizeMode(COLUMN_NAME, QHeaderView.Interactive)
-        header.setSectionResizeMode(COLUMN_UPDATED, QHeaderView.Stretch)
+        header.setSectionResizeMode(COLUMN_UPDATED, QHeaderView.Interactive)
         header.setSectionResizeMode(COLUMN_SEGMENTS, QHeaderView.Fixed)
         header.sectionClicked.connect(self._on_header_clicked)
         header.sectionResized.connect(self._on_section_resized)
@@ -125,8 +131,10 @@ class DocumentList(QTreeWidget):
         self.viewport().installEventFilter(self)
         self._sort_column: int | None = None
         self._sort_order = Qt.AscendingOrder
-        # The width the user dragged Name to, or None while it follows the names.
+        # The widths the user dragged Name and Segments to, or None while
+        # they follow their contents.
         self._name_width: int | None = None
+        self._segments_width: int | None = None
         self._laying_out = False
 
     # -- QListWidget-style access --------------------------------------------
@@ -176,41 +184,67 @@ class DocumentList(QTreeWidget):
 
     @property
     def fits_column_widths(self) -> bool:
-        """Whether Name still follows the names (the user hasn't dragged it)."""
-        return self._name_width is None
+        """Whether every column still follows its contents (none dragged yet)."""
+        return self._name_width is None and self._segments_width is None
 
     def _content_width(self, column: int) -> int:
         return max(self.sizeHintForColumn(column), self.header().sectionSizeHint(column))
 
     def _layout_columns(self) -> None:
-        """Size Segments to its numbers and Name to what the pane can spare."""
+        """Fill the pane exactly: Segments at the right edge, Last Edited between.
+
+        Name and Segments take the width the user dragged them to (or their
+        contents'), and Last Edited the rest; a pane too narrow for that takes
+        the room from Name, then from Segments, never below each column's
+        minimum.
+        """
         header = self.header()
+        smallest = header.minimumSectionSize()
+        room = self.viewport().width()
+        segments = self._segments_width or self._content_width(COLUMN_SEGMENTS)
+        segments = max(smallest, min(segments, room - 2 * smallest))
+        if self._name_width is None:
+            # Fitted: as wide as the names, short of eliding the dates.
+            wanted = self._content_width(COLUMN_NAME)
+            limit = room - segments - self._content_width(COLUMN_UPDATED)
+        else:
+            # Dragged: the user may squeeze the dates, but not hide them.
+            wanted = self._name_width
+            limit = room - segments - smallest
+        name = max(smallest, min(wanted, limit))
+        updated = max(smallest, room - segments - name)
         self._laying_out = True
         try:
-            segments_width = self._content_width(COLUMN_SEGMENTS)
-            header.resizeSection(COLUMN_SEGMENTS, segments_width)
-            room = self.viewport().width() - segments_width
-            smallest = header.minimumSectionSize()
-            if self._name_width is None:
-                # Fitted: as wide as the names, short of eliding the dates.
-                wanted = self._content_width(COLUMN_NAME)
-                limit = room - self._content_width(COLUMN_UPDATED)
-            else:
-                # Dragged: the user may squeeze the dates, but not hide them.
-                wanted = self._name_width
-                limit = room - smallest
-            header.resizeSection(COLUMN_NAME, max(smallest, min(wanted, limit)))
+            header.resizeSection(COLUMN_NAME, name)
+            header.resizeSection(COLUMN_UPDATED, updated)
+            header.resizeSection(COLUMN_SEGMENTS, segments)
         finally:
             self._laying_out = False
 
     def _on_section_resized(self, column: int, _old: int, new: int) -> None:
-        if self._laying_out or column != COLUMN_NAME:
+        if self._laying_out:
             return
-        self._name_width = new
+        header = self.header()
+        if column == COLUMN_NAME:
+            self._name_width = new
+        elif column == COLUMN_UPDATED:
+            # Dragging Last Edited's right edge is dragging Segments' left
+            # edge: Segments takes whatever is now right of it.
+            # It stops where Last Edited would vanish, rather than eating Name,
+            # whose width it fixes where it is so the two stop trading room.
+            self._name_width = header.sectionSize(COLUMN_NAME)
+            right_of_name = self.viewport().width() - header.sectionSize(COLUMN_NAME)
+            smallest = header.minimumSectionSize()
+            self._segments_width = min(right_of_name - new, right_of_name - smallest)
+        else:
+            return
         self._layout_columns()
-        # Keep what the pane allowed, so widening it later doesn't snap Name
-        # out to a width the user dragged past the edge.
-        self._name_width = self.header().sectionSize(COLUMN_NAME)
+        # Keep what the pane allowed, so widening it later doesn't snap a
+        # column out to a width the user dragged past the edge.
+        if column == COLUMN_NAME:
+            self._name_width = header.sectionSize(COLUMN_NAME)
+        else:
+            self._segments_width = header.sectionSize(COLUMN_SEGMENTS)
 
     def eventFilter(self, watched, event) -> bool:
         if watched is self.viewport() and event.type() == QEvent.Resize:

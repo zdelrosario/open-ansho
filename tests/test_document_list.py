@@ -223,7 +223,7 @@ def test_segments_sits_against_the_right_edge_and_nothing_scrolls_sideways(qtbot
 
     assert document_list.horizontalScrollBarPolicy() == Qt.ScrollBarAlwaysOff
     assert header.sectionResizeMode(COLUMN_NAME) == QHeaderView.Interactive
-    assert header.sectionResizeMode(COLUMN_UPDATED) == QHeaderView.Stretch
+    assert header.sectionResizeMode(COLUMN_UPDATED) == QHeaderView.Interactive
     assert header.sectionResizeMode(COLUMN_SEGMENTS) == QHeaderView.Fixed
     for width in (400, 250, 600):
         document_list.resize(width, 300)
@@ -263,4 +263,36 @@ def test_name_fits_the_names_until_dragged_and_gives_way_to_a_narrow_pane(qtbot)
     document_list.resize(220, 300)
     qtbot.wait(1)
     assert header.sectionSize(COLUMN_NAME) < 200
+    assert _right_edge(document_list, COLUMN_SEGMENTS) == document_list.viewport().width()
+
+
+def test_dragging_segments_left_edge_widens_it_against_the_right_edge(qtbot):
+    document_list = DocumentList()
+    qtbot.addWidget(document_list)
+    document_list.resize(500, 300)
+    document_list.show()
+    document_list.set_documents(_rows())
+    header = document_list.header()
+    name = header.sectionSize(COLUMN_NAME)
+    segments = header.sectionSize(COLUMN_SEGMENTS)
+
+    # What dragging the Last Edited | Segments separator 40px left does.
+    header.resizeSection(COLUMN_UPDATED, header.sectionSize(COLUMN_UPDATED) - 40)
+
+    assert header.sectionSize(COLUMN_SEGMENTS) == segments + 40
+    assert header.sectionSize(COLUMN_NAME) == name
+    assert _right_edge(document_list, COLUMN_SEGMENTS) == document_list.viewport().width()
+    assert not document_list.fits_column_widths
+
+    # The width holds through refreshes and a wider pane.
+    document_list.set_documents(_rows())
+    document_list.resize(700, 300)
+    qtbot.wait(1)
+    assert header.sectionSize(COLUMN_SEGMENTS) == segments + 40
+    assert _right_edge(document_list, COLUMN_SEGMENTS) == document_list.viewport().width()
+
+    # Dragged all the way left, it stops before Last Edited vanishes or Name shrinks.
+    header.resizeSection(COLUMN_UPDATED, 1)
+    assert header.sectionSize(COLUMN_UPDATED) == header.minimumSectionSize()
+    assert header.sectionSize(COLUMN_NAME) == name
     assert _right_edge(document_list, COLUMN_SEGMENTS) == document_list.viewport().width()
