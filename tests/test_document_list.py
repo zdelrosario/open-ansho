@@ -208,13 +208,31 @@ def test_applying_a_code_updates_the_open_documents_count(qtbot, tmp_path):
     assert window.document_list.item(1).text(COLUMN_SEGMENTS) == "1"
 
 
+def _layout_list() -> DocumentList:
+    """A `DocumentList` whose columns measure text by its length.
+
+    The widths it fits come from font metrics, and CI's Windows runner has
+    no fonts: every name measures 0px there, so a longer name wouldn't widen
+    anything. Counting characters keeps the layout rules under test the same
+    on every machine.
+    """
+    document_list = DocumentList()
+
+    def width_by_length(column: int) -> int:
+        items = document_list.items()
+        return 8 * max((len(item.text(column)) for item in items), default=0)
+
+    document_list.sizeHintForColumn = width_by_length
+    return document_list
+
+
 def _right_edge(document_list, column):
     header = document_list.header()
     return header.sectionPosition(column) + header.sectionSize(column)
 
 
 def test_segments_sits_against_the_right_edge_and_nothing_scrolls_sideways(qtbot):
-    document_list = DocumentList()
+    document_list = _layout_list()
     qtbot.addWidget(document_list)
     document_list.resize(400, 300)
     document_list.show()
@@ -233,7 +251,7 @@ def test_segments_sits_against_the_right_edge_and_nothing_scrolls_sideways(qtbot
 
 
 def test_name_fits_the_names_until_dragged_and_gives_way_to_a_narrow_pane(qtbot):
-    document_list = DocumentList()
+    document_list = _layout_list()
     qtbot.addWidget(document_list)
     document_list.resize(600, 300)
     document_list.show()
@@ -267,7 +285,7 @@ def test_name_fits_the_names_until_dragged_and_gives_way_to_a_narrow_pane(qtbot)
 
 
 def test_dragging_segments_left_edge_widens_it_against_the_right_edge(qtbot):
-    document_list = DocumentList()
+    document_list = _layout_list()
     qtbot.addWidget(document_list)
     document_list.resize(500, 300)
     document_list.show()
